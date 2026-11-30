@@ -20,6 +20,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > 测试版本记录：正式发版前的改动累积于此。发版时整段转为正式版本记录。
 
+## [1.3.4] - 2026-11-30
+
+拉取速率采样解耦 · 代理 loopback 回退
+
+拉取速度与代理路径解耦
+
+- 修复：拉取镜像时 Web 顶栏速度始终显示 0 —— 原速率采样只挂在代理的流式转发路径上（`app/routers/proxy.py`），而拉取若走直连（daemon 直连上游）流量完全不经过本进程，采样从未触发，`/api/network-speed` 恒返回 `samples: 0`
+- 修复：新增独立的「拉取速率」窗口（`app/traffic.py` 的 `log_pull_speed`），由 `docker pull` 事件的 `progressDetail.current` 累计字节增量驱动，与拉取是否经本代理无关 ⇒ 走代理 / 走直连两种路径顶栏速度都能实时显示
+- 改进：`get_network_speed()` 合并「代理速率」与「拉取速率」两个窗口，取二者较大值而非相加 —— 走代理时同一份流量会同时出现在两个窗口里，相加会让速度翻倍；走直连时代理窗口为 0，结果即为真实拉取速率
+- 改进：只按字节**真实增量**采样，「Download complete」把 `current` 跳到 `total` 的那一下不计入，避免下载末尾速率瞬间虚高
+- 改进：`/api/network-speed` 新增 `proxy_samples` / `pull_samples` 字段，前端顶栏提示由「当前代理下载速率」改为「当前拉取速率（走代理或直连均计入）」
+
+代理 loopback 回退（修复加速完全失效）
+
+- 修复：配置了镜像源加速后，拉取仍每次退回直连、加速完全失效 —— Docker daemon 对**非 loopback** 地址强制走 HTTPS，而本应用代理只提供 HTTP，报 `http: server gave HTTP response to HTTPS client`（`app/docker_service.py` 已有该错误的识别，但只提示不处理）
+- 修复：拉取候选列表为每个非 loopback 镜像源自动派生同端口的 `127.0.0.1` 回退候选（`10.26.2.148:8000` → `127.0.0.1:8000`）—— Docker 默认允许 loopback 走 HTTP，无需改 `daemon.json`、无需重启 Docker 即可命中本代理
+- 改进：错误提示改为说明「已自动改用 127.0.0.1 同端口回退」，并保留 `insecure-registries` 的兜底指引；loopback 派生对已是 loopback / 无端口 / 含路径的镜像源不做处理
+
 ## [1.3.3] - 2026-11-30
 
 挂载下发重写 · 版本号测试标识 · 拉取提速 · 构建缓存独立页

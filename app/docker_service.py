@@ -13,6 +13,7 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from docker.types import Mount
 
 from app.registry import is_known_registry, normalize_mirror
+from app.traffic import log_pull_speed
 
 logger = logging.getLogger("dockerassistant.docker")
 
@@ -21,6 +22,40 @@ class PullCancelled(Exception):
     """拉取被用户主动取消。"""
 
     pass
+
+
+def _is_http_https_mismatch(err_msg: str) -> bool:
+    """判断错误是否为「daemon 以 HTTPS 访问 HTTP 端口」。
+
+    Docker daemon 对非 loopback 的镜像源默认强制 HTTPS，而本应用的
+    代理只提供 HTTP。命中该错误时可用 127.0.0.1 回退（Docker 默认
+    允许 loopback 走 HTTP，无需改 daemon.json）。
+    """
+    low = (err_msg or "").lower()
+    return (
+        "server gave http response to https client" in low
+        or ("https" in low and "http response" in low)
+        or ("tls" in low and "handshake" in low)
+    )
+
+
+def _loopback_variant(mirror: str) -> Optional[str]:
+    """把镜像源地址换成同端口的 loopback 形式。
+
+    仅处理 `host:port` 形式且 host 非 loopback 时才转换；返回 None
+    表示不可转换。
+    """
+    nm = normalize_mirror(mirror)
+    if not nm or "/" in nm:
+        return None
+    if ":" not in nm:
+        return None
+    host, _, port = nm.rpartition(":")
+    if not host or not port.isdigit():
+        return None
+    if host in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        return None
+    return f"127.0.0.1:{port}"
 
 
 class DockerService:
@@ -147,6 +182,15 @@ class DockerService:
                     continue
                 nm = normalize_mirror(m)
                 candidates.append((f"{nm}/{image_ref}", nm))
+                # ---------- loopback 回退候选 ----------
+                # daemon 对非 loopback 镜像源强制 HTTPS，而本代理只提供
+                # HTTP，直接用局域网地址会报 "http: server gave HTTP
+                # response to HTTPS client" 并退回直连（加速完全失效）。
+                # Docker 默认允许 loopback 走 HTTP，故同端口的
+                # 127.0.0.1 变体可在不改 daemon.json 的前提下命中代理。
+                lb = _loopback_variant(nm)
+                if lb:
+                    candidates.append((f"{lb}/{image_ref}", lb))
         if use_direct or not candidates:
             candidates.append((image_ref, "direct"))
 
@@ -228,7 +272,17 @@ class DockerService:
                             if isinstance(cur, int) and isinstance(tot, int) and tot > 0:
                                 entry["total"] = tot
                                 if cur > entry["current"]:
+                                    delta = cur - entry["current"]
                                     entry["current"] = cur
+                                    # ---------- 拉取速率采样 ----------
+                                    # 按层累计字节的增量计速：与拉取是否经本
+                                    # 代理无关（直连时 daemon 同样上报进度），
+                                    # 因此顶栏速度在两条路径下都能实时显示。
+                                    # 只认真实增量，"Download complete" 把
+                                    # current 跳到 total 的那一下不计入，
+                                    # 避免速度瞬间虚高。
+                                    if delta > 0:
+                                        log_pull_speed(delta)
 
                             if status == "Download complete":
                                 entry["downloaded"] = True
@@ -352,16 +406,12 @@ class DockerService:
                     err_msg = str(e)
                     logger.warning("从 %s 拉取 %s 失败: %s", label, src, err_msg)
 
-                    low = err_msg.lower()
-                    if (
-                        "server gave http response to https client" in low
-                        or ("https" in low and "http response" in low)
-                        or ("tls" in low and "handshake" in low)
-                    ):
+                    if _is_http_https_mismatch(err_msg):
                         err_msg += (
-                            "（提示：目标为 HTTP 镜像源，需要在 daemon.json 的 "
-                            "insecure-registries 中加入该地址并重启 Docker。"
-                            "若使用 127.0.0.1:<port>，Docker 默认已允许 HTTP，无需额外配置。）"
+                            "（提示：目标为 HTTP 镜像源，Docker daemon 对非 loopback "
+                            "地址强制 HTTPS。已自动改用 127.0.0.1 同端口回退；"
+                            "若回退也失败，需在 daemon.json 的 insecure-registries "
+                            "中加入该地址并重启 Docker。）"
                         )
                     errors.append(f"{label}: {err_msg}")
 

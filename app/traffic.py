@@ -41,6 +41,16 @@ UPDATER_PULL_CLIENT = "本地更新"
 _SPEED_WINDOW = 5.0
 _recent_speeds: deque = deque(maxlen=1000)
 
+# 拉取速率窗口（与代理速率分离）
+#
+# 背景：镜像拉取有两条路径 —— 经本代理加速（流量过 proxy.py 的流式路径）
+# 与直连（daemon 直连上游，流量完全不经过本进程）。若速率只挂在代理
+# 流式路径上，直连拉取时顶栏速度恒为 0。
+#
+# 因此这里单独维护一组"拉取速率"样本：任何拉取路径都按 docker pull 事件
+# 的 progressDetail.current 累计字节增量写入，与走不走代理无关。
+_recent_pull_speeds: deque = deque(maxlen=1000)
+
 
 def _normalize_image(image: str) -> str:
     """规范化镜像名，去掉常见 registry 前缀，便于去重比较。"""
@@ -81,6 +91,19 @@ def log_speed(bytes_downloaded: int = 0, bytes_uploaded: int = 0) -> None:
     _recent_speeds.append((time.time(), max(0, int(bytes_downloaded)), max(0, int(bytes_uploaded))))
 
 
+def log_pull_speed(bytes_downloaded: int = 0) -> None:
+    """记录一次拉取的字节增量（仅更新内存窗口，不写 DB）。
+
+    与代理速率窗口分开维护：代理速率来自本进程转发的流量，走直连时
+    为 0；拉取速率来自 docker pull 事件，任何拉取路径都有值。
+    两者在 `get_network_speed()` 中合并，顶栏速度因此与拉取是否走
+    代理无关。
+    """
+    if bytes_downloaded <= 0:
+        return
+    _recent_pull_speeds.append((time.time(), int(bytes_downloaded)))
+
+
 def log_traffic(bytes_downloaded: int = 0, bytes_uploaded: int = 0, node_id: int = None):
     if bytes_downloaded <= 0 and bytes_uploaded <= 0 and node_id is None:
         return
@@ -114,31 +137,64 @@ def get_network_speed(window: float = _SPEED_WINDOW) -> dict:
     while _recent_speeds and _recent_speeds[0][0] < cutoff:
         _recent_speeds.popleft()
 
-    if not _recent_speeds:
-        return {"down_bps": 0.0, "up_bps": 0.0, "total_bps": 0.0, "window": window, "samples": 0}
+    while _recent_pull_speeds and _recent_pull_speeds[0][0] < cutoff:
+        _recent_pull_speeds.popleft()
 
-    total_down = 0
-    total_up = 0
+    proxy_down = 0
+    proxy_up = 0
     for _, d, u in _recent_speeds:
-        total_down += d
-        total_up += u
+        proxy_down += d
+        proxy_up += u
 
-    first_ts = _recent_speeds[0][0]
-    span = now - first_ts
-    if span < 0.5:
-        span = 0.5
-    elif span > window:
-        span = window
+    pull_down = 0
+    for _, d in _recent_pull_speeds:
+        pull_down += d
 
-    down_bps = total_down / span
-    up_bps = total_up / span
+    if not _recent_speeds and not _recent_pull_speeds:
+        return {
+            "down_bps": 0.0,
+            "up_bps": 0.0,
+            "total_bps": 0.0,
+            "window": window,
+            "samples": 0,
+            "proxy_samples": 0,
+            "pull_samples": 0,
+        }
+
+    # ---------- 代理速率（本进程转发的流量） ----------
+    if _recent_speeds:
+        first_ts = _recent_speeds[0][0]
+        span = now - first_ts
+        span = min(max(span, 0.5), window)
+        proxy_down_bps = proxy_down / span
+        proxy_up_bps = proxy_up / span
+    else:
+        proxy_down_bps = 0.0
+        proxy_up_bps = 0.0
+
+    # ---------- 拉取速率（docker pull 事件字节增量） ----------
+    if _recent_pull_speeds:
+        first_ts = _recent_pull_speeds[0][0]
+        span = now - first_ts
+        span = min(max(span, 0.5), window)
+        pull_down_bps = pull_down / span
+    else:
+        pull_down_bps = 0.0
+
+    # 走代理时，同一份流量会同时出现在代理窗口与拉取窗口里，
+    # 直接相加会让速度翻倍；此时取两者较大值（都指向同一次下载）。
+    # 走直连时只有拉取窗口有值，代理窗口为 0，结果即为拉取速率。
+    down_bps = max(proxy_down_bps, pull_down_bps)
+    up_bps = proxy_up_bps
 
     return {
         "down_bps": round(down_bps, 2),
         "up_bps": round(up_bps, 2),
         "total_bps": round(down_bps + up_bps, 2),
         "window": window,
-        "samples": len(_recent_speeds),
+        "samples": len(_recent_speeds) + len(_recent_pull_speeds),
+        "proxy_samples": len(_recent_speeds),
+        "pull_samples": len(_recent_pull_speeds),
     }
 
 
