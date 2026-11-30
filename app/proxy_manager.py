@@ -14,6 +14,7 @@ from sqlmodel import Session, select
 from app.config import config
 from app.core import progress
 from app.db import engine, ProxyNode, HealthCheckLog, get_shanghai_time
+from app.registry import DEFAULT_REGISTRY_HOST_BY_TYPE
 
 logger = logging.getLogger("dockerassistant.proxy_manager")
 
@@ -314,6 +315,28 @@ def _path_has_registry_prefix(path: str) -> bool:
             if path_lower.startswith(a + "/") or path_lower.startswith(a + "."):
                 return True
     return False
+
+
+def _fallback_for_path(path: str) -> tuple[str, str]:
+    """无可用节点时的兜底：按 path 的 registry 前缀选对应官方源，返回 (url, adjusted_path)。
+
+    避免 ghcr.io / quay.io 等镜像在节点全不可用时被错误转发到 registry-1.docker.io。
+    """
+    aliases = _get_route_aliases()
+    best_type: Optional[str] = None
+    best_consumed = 0
+    for reg_type, reg_aliases in aliases.items():
+        _, consumed = _match_any_prefix(path, reg_aliases)
+        if consumed > best_consumed:
+            best_consumed = consumed
+            best_type = reg_type
+
+    if best_type:
+        host = DEFAULT_REGISTRY_HOST_BY_TYPE.get(best_type, "registry-1.docker.io")
+        adjusted = path[best_consumed:] if best_consumed else path
+        return f"https://{host}", adjusted
+
+    return "https://registry-1.docker.io", path
 
 
 # ============================================================
@@ -1019,13 +1042,14 @@ def get_candidate_proxies(path: str = "") -> list[tuple[ProxyNode, str]]:
             candidates.append((p, path))
 
     if not candidates:
+        fb_url, fb_path = _fallback_for_path(path)
         candidates.append(
             (
                 ProxyNode(
                     name="Docker-Assistant Fallback",
-                    url="https://registry-1.docker.io",
+                    url=fb_url,
                 ),
-                path,
+                fb_path,
             )
         )
 

@@ -1,17 +1,8 @@
+# 默认部署：直接拉取 latest 镜像，无需 Dockerfile / 源码。
+# 本地有 Dockerfile 想从源码构建时，用 docker-compose.build.yml 覆盖：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 services:
   docker-assistant:
-    build:
-      context: .
-      args:
-        # 基础镜像。默认走国内公共代理（DaoCloud）。
-        #
-        # 换成其他可用地址（按需替换）：
-        #   - DaoCloud 代理：       docker.m.daocloud.io/library/python:3.12.10-slim
-        #   - 1ms 代理：            docker.1ms.run/library/python:3.12.10-slim
-        #   - 1Panel 代理：         docker.1panel.live/library/python:3.12.10-slim
-        #   - 阿里云个人加速器：     <your-id>.mirror.aliyuncs.com/library/python:3.12.10-slim
-        #   - 直连官方 Docker Hub： python:3.12.10-slim
-        BASE_IMAGE: docker.m.daocloud.io/library/python:3.12.10-slim
     image: docker.cnb.cool/1983shake/docker-assistant:latest
     container_name: docker-assistant
     restart: unless-stopped

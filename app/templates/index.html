@@ -430,7 +430,7 @@
                             </span>
 
                             <span class="header-stat-chip net"
-                                  :class="{ zero: netSpeed.down_bps < 1024, active: netSpeed.down_bps >= 1024 * 1024 }"
+                                  :class="{ active: netSpeed.down_bps >= 1024 * 1024 }"
                                   :title="'当前代理下载速率（' + netSpeed.window + ' 秒滑动平均）'">
                                 <i class="fas fa-arrow-down"></i>
                                 <span class="num">[[ netSpeedText(netSpeed.down_bps) ]]</span>
@@ -456,6 +456,10 @@
                     @click="switchMainView('images')">
                     <i class="fas fa-layer-group mr-1"></i> 镜像管理
                     <span class="badge-count">[[ updImageCount ]]</span>
+                </button>
+                <button class="main-tab" :class="{ active: currentMainView === 'build-cache' }"
+                    @click="switchMainView('build-cache')">
+                    <i class="fas fa-boxes mr-1"></i> 构建缓存
                 </button>
                 <button class="main-tab" :class="{ active: currentMainView === 'logs' }"
                     @click="switchMainView('logs')">
@@ -766,37 +770,6 @@
                                 <button id="btnUpdRefreshImages" class="upd-btn ghost"><i class="fas fa-redo mr-1"></i>刷新</button>
                             </div>
                         </div>
-                        <div class="flex justify-between items-center mb-3 gap-2 flex-wrap">
-                            <div class="text-xs text-gray-600 flex items-center gap-1.5 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5">
-                                <i class="fas fa-database text-gray-400"></i>
-                                <span>构建缓存（已下载未清理）：</span>
-                                <span id="updBuildCacheText" class="font-medium text-gray-800">加载中…</span>
-                            </div>
-                            <div class="flex items-center gap-1.5">
-                                <button id="btnUpdToggleBuildCache" class="upd-btn ghost"><i class="fas fa-list-ul mr-1"></i>缓存明细</button>
-                                <button id="btnUpdPruneBuildCacheSel" class="upd-btn ghost" disabled><i class="fas fa-broom mr-1"></i>清理选中</button>
-                                <button id="btnUpdPruneBuildCache" class="upd-btn ghost"><i class="fas fa-trash-alt mr-1"></i>清理全部</button>
-                            </div>
-                        </div>
-                        <div id="updBuildCachePanel" class="hidden mb-3 w-full bg-white border border-gray-200 rounded-xl overflow-x-auto shadow-sm">
-                            <table class="node-table">
-                                <thead>
-                                    <tr>
-                                        <th style="width:36px"><input type="checkbox" id="updBcChkAll" title="全选"></th>
-                                        <th>缓存 ID</th>
-                                        <th style="width:80px">类型</th>
-                                        <th>构建步骤 / 描述</th>
-                                        <th style="width:90px">大小</th>
-                                        <th style="width:80px">状态</th>
-                                        <th style="width:70px">引用次数</th>
-                                        <th style="width:130px">最近使用</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="updBuildCacheBody">
-                                    <tr><td colspan="8" class="text-center text-gray-400 py-6">暂无缓存明细</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
                         <div class="w-full bg-white border border-gray-200 rounded-xl overflow-x-auto shadow-sm">
                             <table class="node-table" id="updImagesTable">
                                 <colgroup>
@@ -829,7 +802,52 @@
             </main>
         </div>
 
-        <!-- View 4: 运行日志 -->
+        <!-- View 4: 构建缓存 -->
+        <div id="view-build-cache" class="view-pane" v-show="currentMainView === 'build-cache'">
+            <main class="container mx-auto px-5 py-5">
+                <div class="app-shell">
+                    <div class="bg-white rounded-xl shadow-md p-5">
+                        <div class="flex justify-between items-center mb-4 flex-wrap gap-2">
+                            <div>
+                                <h3 class="text-lg font-bold text-gray-800 tracking-tight">构建缓存</h3>
+                                <p class="text-xs text-gray-500 mt-1">已下载未清理的 Docker 构建层缓存，清理不影响镜像与容器</p>
+                            </div>
+                            <div class="flex flex-wrap gap-1.5 items-center">
+                                <button id="btnUpdRefreshBuildCache" class="upd-btn ghost"><i class="fas fa-redo mr-1"></i>刷新</button>
+                                <button id="btnUpdPruneBuildCacheSel" class="upd-btn ghost" disabled><i class="fas fa-broom mr-1"></i>清理选中</button>
+                                <button id="btnUpdPruneBuildCache" class="upd-btn ghost"><i class="fas fa-trash-alt mr-1"></i>清理全部</button>
+                            </div>
+                        </div>
+                        <div class="text-xs text-gray-600 flex items-center gap-1.5 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5 mb-3">
+                            <i class="fas fa-database text-gray-400"></i>
+                            <span>构建缓存（已下载未清理）：</span>
+                            <span id="updBuildCacheText" class="font-medium text-gray-800">加载中…</span>
+                        </div>
+                        <div id="updBuildCachePanel" class="w-full bg-white border border-gray-200 rounded-xl overflow-x-auto shadow-sm">
+                            <table class="node-table">
+                                <thead>
+                                    <tr>
+                                        <th style="width:36px"><input type="checkbox" id="updBcChkAll" title="全选"></th>
+                                        <th>缓存 ID</th>
+                                        <th style="width:80px">类型</th>
+                                        <th>构建步骤 / 描述</th>
+                                        <th style="width:90px">大小</th>
+                                        <th style="width:80px">状态</th>
+                                        <th style="width:70px">引用次数</th>
+                                        <th style="width:130px">最近使用</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="updBuildCacheBody">
+                                    <tr><td colspan="8" class="text-center text-gray-400 py-6">暂无缓存明细</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </main>
+        </div>
+
+        <!-- View 5: 运行日志 -->
         <div id="view-logs" class="view-pane" v-show="currentMainView === 'logs'">
             <main class="container mx-auto px-5 py-5">
                 <div class="app-shell">
@@ -1783,7 +1801,7 @@
                     <i class="fab fa-github mr-1"></i>Docker-Assistant
                 </a>
                 <span class="text-gray-300">·</span>
-                <span class="text-[10.5px] text-gray-400 mono-num">v{{ app_version }}</span>
+                <span class="text-[10.5px] text-gray-400 mono-num">{{ app_version }}</span>
             </p>
         </footer>
     </div>
@@ -2035,7 +2053,7 @@
 
                         const urlParams = new URLSearchParams(location.search);
                         const v = urlParams.get('view');
-                        if (v && ['proxy', 'containers', 'images', 'logs'].includes(v)) {
+                        if (v && ['proxy', 'containers', 'images', 'build-cache', 'logs'].includes(v)) {
                             setTimeout(() => this.switchMainView(v), 0);
                         }
                     },
@@ -2166,6 +2184,8 @@
                                 if (window.__updRefreshContainers) window.__updRefreshContainers();
                             } else if (v === 'images') {
                                 if (window.__updRefreshImages) window.__updRefreshImages();
+                            } else if (v === 'build-cache') {
+                                if (window.__updRefreshBuildCache) window.__updRefreshBuildCache();
                             } else if (v === 'logs') {
                                 if (window.__updPollLogs) window.__updPollLogs();
                             }
@@ -2542,6 +2562,7 @@
             window.__currentMainView = name;
             if (name === 'containers') { refreshContainers(); refreshSummary(); }
             else if (name === 'images') { refreshImages(); refreshSummary(); }
+            else if (name === 'build-cache') { refreshBuildCache(); refreshSummary(); }
             else if (name === 'proxy') { refreshPullRecords(); }
             else if (name === 'logs') pollLogs();
         };
@@ -3169,7 +3190,6 @@
                 updState.images = images || [];
                 setImageCount((images || []).length);
                 if (window.__currentMainView === "images") renderImages();
-                refreshBuildCache();
             } catch (e) { /* 静默 */ }
         }
         async function refreshBuildCache() {
@@ -3249,13 +3269,6 @@
                 });
             });
             syncBuildCacheSelUI();
-        }
-        function toggleBuildCacheDetail() {
-            const panel = $("#updBuildCachePanel");
-            if (!panel) return;
-            const willShow = panel.classList.contains("hidden");
-            panel.classList.toggle("hidden");
-            if (willShow && !buildCacheEntries().length) refreshBuildCache();
         }
         async function pruneBuildCache() {
             if (!confirm("确认清理 Docker 构建缓存？\n将删除已下载但未清理的构建层缓存（不影响镜像与容器），下次构建需重新下载。")) return;
@@ -3492,10 +3505,10 @@
                 btnPruneUnused.dataset.bound = "1";
                 btnPruneUnused.addEventListener("click", pruneUnusedImages);
             }
-            const btnToggleBuildCache = $("#btnUpdToggleBuildCache");
-            if (btnToggleBuildCache && !btnToggleBuildCache.dataset.bound) {
-                btnToggleBuildCache.dataset.bound = "1";
-                btnToggleBuildCache.addEventListener("click", toggleBuildCacheDetail);
+            const btnRefreshBuildCache = $("#btnUpdRefreshBuildCache");
+            if (btnRefreshBuildCache && !btnRefreshBuildCache.dataset.bound) {
+                btnRefreshBuildCache.dataset.bound = "1";
+                btnRefreshBuildCache.addEventListener("click", refreshBuildCache);
             }
             const chkBcAll = $("#updBcChkAll");
             if (chkBcAll && !chkBcAll.dataset.bound) {
@@ -3566,6 +3579,7 @@
             await refreshImages();
             await refreshSummary();
         };
+        window.__updRefreshBuildCache = refreshBuildCache;
         window.__updPollLogs = pollLogs;
 
         // 无感刷新最近拉取记录（供容器更新流程调用，不整体刷新页面）
@@ -3585,6 +3599,7 @@
             updateLogLevelBadge();
             refreshContainers();
             refreshImages();
+            refreshBuildCache();
             refreshSummary();
         });
 

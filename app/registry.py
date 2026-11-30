@@ -18,6 +18,33 @@ logger = logging.getLogger("dockerassistant.registry")
 
 DOCKER_HUB_REGISTRIES = {"registry-1.docker.io", "docker.io", "index.docker.io"}
 
+# 已知 registry host → 类型（非 Docker Hub 也纳入，供拉取阶段决定是否走代理）
+# 与 updater_service._KNOWN_REGISTRY_PREFIXES / proxy_manager.DEFAULT_ROUTE_ALIASES 保持一致
+KNOWN_REGISTRY_HOSTS: Dict[str, str] = {
+    "registry-1.docker.io": "dockerhub",
+    "docker.io": "dockerhub",
+    "index.docker.io": "dockerhub",
+    "ghcr.io": "ghcr",
+    "gcr.io": "gcr",
+    "k8s.gcr.io": "gcr",
+    "registry.k8s.io": "gcr",
+    "quay.io": "quay",
+    "mcr.microsoft.com": "mcr",
+    "nvcr.io": "nvcr",
+    "docker.elastic.co": "elastic",
+}
+
+# 各类型官方默认源 host（代理无可用节点时的 fallback，避免非 Hub 镜像落到 Docker Hub）
+DEFAULT_REGISTRY_HOST_BY_TYPE: Dict[str, str] = {
+    "dockerhub": "registry-1.docker.io",
+    "ghcr": "ghcr.io",
+    "gcr": "gcr.io",
+    "quay": "quay.io",
+    "mcr": "mcr.microsoft.com",
+    "nvcr": "nvcr.io",
+    "elastic": "docker.elastic.co",
+}
+
 ACCEPT_HEADERS = ", ".join(
     [
         "application/vnd.docker.distribution.manifest.v2+json",
@@ -64,6 +91,15 @@ def normalize_mirror(mirror: str) -> str:
 def is_dockerhub(image_ref: str) -> bool:
     registry, _, _ = parse_image_reference(image_ref)
     return registry in DOCKER_HUB_REGISTRIES
+
+
+def is_known_registry(image_ref: str) -> bool:
+    """是否为已知 registry（含 Docker Hub / ghcr / quay / mcr / gcr / nvcr / elastic）。
+
+    已知 registry 的镜像拉取应经本代理路由到对应类型节点；未知 registry 保持直连。
+    """
+    registry, _, _ = parse_image_reference(image_ref)
+    return registry.lower() in KNOWN_REGISTRY_HOSTS
 
 
 # ============================================================

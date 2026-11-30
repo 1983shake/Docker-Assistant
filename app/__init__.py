@@ -27,10 +27,10 @@ import re
 #  __test_sequence__  测试版序号（正式版恒为 0）
 #  __docker_tag__     镜像正式标签（与 CI 构建版本一致）
 # ============================================================
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 __release_status__ = "formal"
 __test_sequence__ = 0
-__docker_tag__ = "1.3.2"
+__docker_tag__ = "1.3.3"
 
 
 # ============================================================
@@ -46,10 +46,25 @@ APP_LICENSE = "GPL-3.0"
 # ============================================================
 #  结构化元信息（供 API / 模板直接使用）
 # ============================================================
+def get_display_version() -> str:
+    """返回面向用户展示的版本号（唯一来源仍为上方四字段）。
+
+    测试版：V{version}-T{test_sequence}（如 V1.3.2-T7）
+    正式版：V{version}（如 V1.3.3）
+    """
+    base = f"V{__version__}"
+    if __release_status__ == "test" and __test_sequence__ > 0:
+        return f"{base}-T{__test_sequence__}"
+    return base
+
+
 APP_INFO: dict = {
     "name": APP_NAME,
     "tagline": APP_TAGLINE,
     "version": __version__,
+    "display_version": get_display_version(),
+    "release_status": __release_status__,
+    "test_sequence": __test_sequence__,
     "start_year": APP_START_YEAR,
     "repo": APP_REPO,
     "license": APP_LICENSE,

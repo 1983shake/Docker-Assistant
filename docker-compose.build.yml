@@ -1,0 +1,23 @@
+# 本地源码构建覆盖文件（仅当项目根目录存在 Dockerfile 时使用）
+#
+# 用法（在项目根目录执行）：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# 说明：
+#   - 本文件只覆盖 build 段；container_name / ports / volumes / environment
+#     等配置全部继承 docker-compose.yml，避免两处维护。
+#   - 构建产物的 image tag 沿用主文件的 latest，便于与仓库镜像一致。
+services:
+  docker-assistant:
+    build:
+      context: .
+      args:
+        # 基础镜像。默认走国内公共代理（DaoCloud）。
+        #
+        # 换成其他可用地址（按需替换）：
+        #   - DaoCloud 代理：       docker.m.daocloud.io/library/python:3.12.10-slim
+        #   - 1ms 代理：            docker.1ms.run/library/python:3.12.10-slim
+        #   - 1Panel 代理：         docker.1panel.live/library/python:3.12.10-slim
+        #   - 阿里云个人加速器：     <your-id>.mirror.aliyuncs.com/library/python:3.12.10-slim
+        #   - 直连官方 Docker Hub： python:3.12.10-slim
+        BASE_IMAGE: docker.m.daocloud.io/library/python:3.12.10-slim

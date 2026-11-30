@@ -219,6 +219,7 @@ __marimo__/
 
 # Docker-Assistant 项目特定
 .backups/
+backup/
 .workbuddy/
 data/
 config/config.yaml.bak

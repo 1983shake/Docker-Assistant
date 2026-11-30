@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
+import posixpath
 import socket
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import docker
 from docker.errors import APIError, ImageNotFound, NotFound
+from docker.types import Mount
 
-from app.registry import is_dockerhub, normalize_mirror
+from app.registry import is_known_registry, normalize_mirror
 
 logger = logging.getLogger("dockerassistant.docker")
 
@@ -136,7 +138,9 @@ class DockerService:
           - ready      : 全部层已完成
         """
         candidates: List[Tuple[str, str]] = []
-        if is_dockerhub(image_ref):
+        # 所有已知 registry（docker.io/ghcr.io/quay.io/mcr.microsoft.com/gcr.io/
+        # nvcr.io/docker.elastic.co）均优先经本代理走对应类型节点；未知 registry 直连。
+        if is_known_registry(image_ref):
             for m in mirrors or []:
                 m = m.strip()
                 if not m:
@@ -531,45 +535,111 @@ class DockerService:
                     len(hc.get("PortBindings") or {}),
                 )
 
-        volumes: Dict[str, Any] = {}
-        covered_dests: set = set()
+        # ==========================================================
+        #  挂载重建（v1.3.3 重写）
+        #
+        #  历史问题：用 volumes={源: {"bind": 目标, "mode": 模式}} 字典下发时，
+        #  docker-py 会把它**同时**写成两处：
+        #    ① HostConfig.Binds  —— "源:目标:模式" 字符串列表；
+        #    ② Config.Volumes    —— 目标路径列表。
+        #  daemon 侧 registerMountPoints 会按目标路径唯一性校验 Binds/Mounts，
+        #  而 Binds 字符串会被 daemon 重新解析（SplitN(raw, ":", 4) + path.Clean），
+        #  与我们本地算出的目标可能不一致；Config.Volumes 又会让 daemon 走一遍
+        #  匿名卷流程。两处叠加即出现 `400 Duplicate mount point: /app`。
+        #
+        #  新策略（三条同时成立才彻底断开该报错）：
+        #  1. 只以容器 inspect 的 Mounts 列表为事实来源 —— 它由 daemon 的
+        #     MountPoints（以规范化目标为键的 map）生成，**目标天然唯一**；
+        #  2. 用 docker.types.Mount 下发（只写 HostConfig.Mounts），
+        #     不再下发 HostConfig.Binds，杜绝 "源:目标:模式" 的二次解析歧义
+        #     （Windows 盘符、尾斜杠、只读标记、卷名等）；
+        #  3. 客户端不再下发 Config.Volumes，daemon 只会处理镜像声明的卷。
+        # ==========================================================
+        mounts: List[Mount] = []
+        seen_targets: set = set()
 
+        def _norm_mount_target(dest: Any) -> Optional[str]:
+            """规范化容器内挂载目标路径。
+
+            与 daemon 的 path.Clean 语义对齐：/app、/app/、/app/.、//app
+            都会被折叠成同一个挂载点，若按原始字符串去重会漏判。
+            """
+            if not dest:
+                return None
+            normalized = posixpath.normpath(str(dest))
+            segments = [p for p in normalized.split("/") if p]
+            return "/" + "/".join(segments) if segments else "/"
+
+        def _add_mount(target: str, source: str, mtype: str, read_only: bool) -> None:
+            """登记一个挂载；目标重复时保留先出现的一条并告警。"""
+            if target in seen_targets:
+                logger.warning(
+                    "挂载目标 %s 重复（已规范化），跳过：type=%s source=%s",
+                    target, mtype, source,
+                )
+                return
+            seen_targets.add(target)
+            mount = Mount(target=target, source=source, type=mtype, read_only=read_only)
+            if mtype == "bind":
+                # 对齐 `docker run -v` 语义：源路径不存在时由 daemon 创建目录，
+                # 而不是像 `--mount` 那样直接报 "bind source does not exist"。
+                mount["BindOptions"] = {"CreateMountpoint": True}
+            mounts.append(mount)
+
+        skipped_tmpfs: List[str] = []
         for m in attrs.get("Mounts") or []:
             mtype = (m.get("Type") or "bind").lower()
-            dest = m.get("Destination")
+            dest = _norm_mount_target(m.get("Destination"))
             if not dest:
                 continue
             if mtype == "tmpfs":
+                # tmpfs 走 HostConfig.Tmpfs，当前重建流程不还原（保持历史行为）
+                skipped_tmpfs.append(dest)
                 continue
+            read_only = not bool(m.get("RW", True))
             if mtype == "volume":
-                src = m.get("Name") or m.get("Source")
+                src = m.get("Name") or ""
+                if not src:
+                    logger.warning("命名卷挂载 %s 缺少卷名，已跳过", dest)
+                    continue
+                _add_mount(dest, src, "volume", read_only)
+            elif mtype == "bind":
+                src = m.get("Source") or ""
+                if not src:
+                    logger.warning("绑定挂载 %s 缺少源路径，已跳过", dest)
+                    continue
+                _add_mount(dest, src, "bind", read_only)
             else:
-                src = m.get("Source") or m.get("Name")
-            if not src:
-                continue
-            if dest in covered_dests:
-                logger.warning("容器挂载目标 %s 重复出现（Mounts 内），已跳过源=%s", dest, src)
-                continue
-            covered_dests.add(dest)
-            mode = "rw" if m.get("RW", True) else "ro"
-            volumes[src] = {"bind": dest, "mode": mode}
+                logger.warning("暂不支持的挂载类型 %s（目标 %s），已跳过", mtype, dest)
 
-        for b in hc.get("Binds") or []:
-            parts = b.split(":")
-            if len(parts) < 2:
-                continue
-            src = parts[0]
-            dest = parts[1]
-            mode = parts[2] if len(parts) >= 3 else "rw"
-            if not src or not dest:
-                continue
-            if dest in covered_dests:
-                continue
-            covered_dests.add(dest)
-            volumes[src] = {"bind": dest, "mode": mode}
+        if not mounts:
+            # 兜底：inspect 未给出 Mounts 时，退回解析 HostConfig.Binds。
+            # 用 rsplit 从右切，兼容 Windows 盘符（C:\data:/app:rw）。
+            for b in hc.get("Binds") or []:
+                parts = str(b).rsplit(":", 2)
+                if len(parts) < 2:
+                    continue
+                if len(parts) == 3:
+                    src, dest, mode = parts
+                else:
+                    src, dest = parts
+                    mode = "rw"
+                dest = _norm_mount_target(dest)
+                if not dest or not src:
+                    continue
+                is_abs = src.startswith("/") or (len(src) > 1 and src[1] == ":")
+                _add_mount(dest, src, "bind" if is_abs else "volume", "ro" in mode.split(","))
 
-        if volumes:
-            kwargs["volumes"] = volumes
+        if skipped_tmpfs:
+            logger.info("以下 tmpfs 挂载未重建（保持历史行为）：%s", ", ".join(skipped_tmpfs))
+
+        if mounts:
+            kwargs["mounts"] = mounts
+            logger.info(
+                "重建挂载 %d 个：%s",
+                len(mounts),
+                "; ".join(f"{m['Type']}:{m['Source']}->{m['Target']}" for m in mounts),
+            )
 
         return kwargs
 
@@ -590,7 +660,10 @@ class DockerService:
         except NotFound:
             pass
 
-        logger.info("用新镜像 %s 创建临时容器 %s", new_image, tmp_name)
+        logger.info(
+            "用新镜像 %s 创建临时容器 %s（挂载 %d 个）",
+            new_image, tmp_name, len(kwargs.get("mounts") or []),
+        )
         new_container = self.client.containers.create(image=new_image, name=tmp_name, **kwargs)
 
         custom_nets = [n for n in (ns.get("Networks") or {}).keys() if n not in ("bridge", "host", "none")]

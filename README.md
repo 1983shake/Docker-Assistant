@@ -26,6 +26,7 @@ Docker-Assistant 是一个把「镜像代理加速」与「容器镜像更新」
 - **一键更新**：拉取新镜像 + 安全重建容器
 - **批量更新**：一次勾选多个容器并发更新
 - **镜像管理**：列出、删除、清理悬空/未使用镜像
+- **构建缓存**：独立标签页，查看已下载未清理的构建层缓存，支持勾选清理与一键清理
 
 ### 运行日志
 
@@ -36,8 +37,8 @@ Docker-Assistant 是一个把「镜像代理加速」与「容器镜像更新」
 
 - **单容器、单端口、单配置文件**，无外部依赖（SQLite 内嵌）
 - **首次启动自动生成配置**，无需手动准备
-- **Web 管理后台**：镜像加速 / 容器列表 / 镜像管理 / 运行日志
-- **顶栏实时统计**：拉取状态、容器状态、网络速率
+- **Web 管理后台**：镜像加速 / 容器列表 / 镜像管理 / 构建缓存 / 运行日志
+- **顶栏实时统计**：拉取状态、容器状态、网络速率（拉取中实时更新，始终常显）
 - **配置在线编辑**：修改后自动备份并立即重载
 
 ---
@@ -56,9 +57,11 @@ Docker-Assistant 是一个把「镜像代理加速」与「容器镜像更新」
 
 ![容器列表](docs/screenshots/02-容器列表.png)
 
-**镜像管理** —— 本地镜像（使用中 / 未使用 / 悬空）与构建缓存明细
+**镜像管理** —— 本地镜像（使用中 / 未使用 / 悬空）
 
 ![镜像管理](docs/screenshots/03-镜像管理.png)
+
+**构建缓存** —— 独立标签页（位于镜像管理与运行日志之间），展示缓存统计与明细，支持勾选清理、清理全部与手动刷新
 
 **运行日志** —— 分级着色日志流，支持按级别过滤
 
@@ -100,15 +103,30 @@ Docker-Assistant 是一个把「镜像代理加速」与「容器镜像更新」
 mkdir -p /opt/docker-assistant && cd /opt/docker-assistant
 ```
 
-创建 `docker-compose.yml`（内容见下方）。
+创建 `docker-compose.yml`（内容见下方）。若本地保留源码与 `Dockerfile`，可再从仓库拷贝 `docker-compose.build.yml` 用于本地构建（见「本地源码构建」）。
 
 ### 2. 目录结构
+
+镜像部署（默认，无需源码）：
 
 ```
 /opt/docker-assistant/
 ├── docker-compose.yml
 ├── config/                # 空目录，首次启动自动生成 config.yaml
 └── data/                  # 空目录，存放数据库与日志
+```
+
+本地源码构建（多一个覆盖文件）：
+
+```
+/opt/docker-assistant/
+├── docker-compose.yml
+├── docker-compose.build.yml   # 仅含 build 段，继承主文件配置
+├── Dockerfile
+├── app/                       # 源码目录
+├── requirements.txt
+├── config/
+└── data/
 ```
 
 > **无需提前准备 `config.yaml`**：首次启动时程序会自动生成一份带完整注释的默认配置。
@@ -118,7 +136,7 @@ mkdir -p /opt/docker-assistant && cd /opt/docker-assistant
 ```yaml
 services:
   docker-assistant:
-    image: docker.cnb.cool/1983shake/docker-assistant:1.3.2
+    image: docker.cnb.cool/1983shake/docker-assistant:latest
     container_name: docker-assistant
     restart: unless-stopped
     ports:
@@ -137,9 +155,23 @@ services:
 
 ### 4. 启动
 
+按是否有本地 `Dockerfile` 选择：
+
+**方式 A · 镜像部署（默认，无源码）**
+
 ```bash
 docker compose up -d
 ```
+
+**方式 B · 本地源码构建（项目根目录有 `Dockerfile`）**
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
+`docker-compose.build.yml` 仅覆盖 `build` 段（含 `BASE_IMAGE` 参数），端口、挂载、环境变量等全部继承 `docker-compose.yml`，无需重复维护。
+
+> 两种方式产出的镜像使用同一 tag（`:latest`），可在同一目录间切换，不会生成额外标签。
 
 首次启动会自动完成：
 
@@ -433,6 +465,7 @@ docker compose up -d
 
 | 版本    | 日期         | 概要                                   |
 | ----- | ---------- | ------------------------------------ |
+| 1.3.3 | 2026-11-30 | 挂载下发重写 · 版本号测试标识 · 拉取提速 · 构建缓存独立页 |
 | 1.3.2 | 2026-11-25 | manifest 401 节点切换修复                     |
 | 1.3.1 | 2026-10-19 | 拉取统计无感刷新修复 · Docker 构建去依赖 CHANGELOG.md |
 | 1.3.0 | 2026-10-16 | 取消强制关闭 · 拉取记录无感刷新 · 构建缓存明细清理 · 全流程优化 |

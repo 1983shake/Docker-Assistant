@@ -20,6 +20,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > 测试版本记录：正式发版前的改动累积于此。发版时整段转为正式版本记录。
 
+## [1.3.3] - 2026-11-30
+
+挂载下发重写 · 版本号测试标识 · 拉取提速 · 构建缓存独立页
+
+容器重建挂载下发方式重写
+
+- 修复：更新 `flare-flare-1` / `gguf-manager` 时 `containers.create` 报 400 `Duplicate mount point: /app`（`gguf-manager` 报 `/app/config`）——旧实现用 `volumes={源: {...}}` 字典下发挂载，docker-py 会把它**同时**写成 `HostConfig.Binds`（`源:目标:模式` 字符串）与 `Config.Volumes`（目标路径列表）；daemon 侧 `registerMountPoints` 按 `path.Clean` 后的目标唯一性校验 Binds/Mounts，而 Binds 字符串会被 daemon 用 `SplitN(raw, ":", 4)` 重新解析，客户端与 daemon 的目标判定一旦不一致即被判为重复挂载点
+- 重构：挂载重建改为**只以容器 inspect 的 `Mounts` 列表为事实来源**（该列表由 daemon 的 `MountPoints` 生成，目标天然唯一），并通过 `docker.types.Mount` 下发（只写 `HostConfig.Mounts`），不再下发 `HostConfig.Binds` 与 `Config.Volumes`，从结构上消除 bind 字符串二次解析歧义（Windows 盘符、尾斜杠、只读标记、卷名）
+- 改进：挂载重建时输出挂载计划日志（类型/源/目标），并在目标重复、类型不支持、命名卷缺名时给出告警，便于线上定位；绑定挂载补 `BindOptions.CreateMountpoint`，保持 `docker run -v` 的「源路径缺失时自动创建」语义；inspect 未提供 `Mounts` 时以 `rsplit` 从右解析 `HostConfig.Binds` 兜底（兼容 Windows 盘符）
+
+Web 版本号显示测试标识
+
+- 修复：Web 页脚版本号始终显示 `v1.3.2`，未体现测试状态——新增 `app.get_display_version()`，从 `__version__` / `__release_status__` / `__test_sequence__` 单一来源派生 `display_version`（测试版 `V1.3.2-T6`、正式版 `V1.3.2`），`APP_INFO` 同步暴露；Web 路由改传该字段，页脚模板移除硬编码小写 `v` 前缀
+- 改进：`APP_INFO` 新增 `release_status` / `test_sequence` 字段，`/api/updater/meta` 亦可读取当前版本状态
+
+容器更新重复挂载点修复
+
+- 修复：更新容器时 `containers.create` 报 400 `Duplicate mount point: /app`——`_build_create_kwargs` 按原始字符串比较挂载目标，`/app` 与 `/app/`（或 `/app/.`、`//app`）被视为不同目标，Docker 规范化后判定为同一挂载点而拒绝创建；改为统一规范化目标路径后去重，并在提交前按目标二次去重兜底
+
+拉取速度实时显示修复
+
+- 修复：拉取镜像时 Web 顶栏速度长期显示 0、下载结束又瞬间虚高——原速率样本仅在 blob 整层下载完成后由 `log_traffic` 一次性写入，大层下载期间无任何采样；改为流式下载中每 0.5 秒按 chunk 增量写入滑动窗口，下载过程中即可实时看到速度
+- 改进：速率采样（`log_speed`，仅内存窗口）与流量统计（`log_traffic`，写 DB）分离，避免同一次下载被重复计入导致速度虚高；中断/结束强制冲刷尾部增量，末段速率不丢失
+- 改进：顶栏速度标签取消低速半透明（`zero`）样式，始终清晰常显当前速率
+
+构建缓存独立导航页
+
+- 新增：构建缓存从「镜像管理」页内嵌区块提升为同级主标签页，位于「镜像管理」与「运行日志」之间；独立展示缓存统计与明细表，保留勾选清理、清理全部，并新增刷新按钮
+- 改进：缓存数据不再随镜像管理页刷新而请求，改由进入构建缓存页时加载；移除原缓存明细折叠交互，页面打开即展示全部明细
+- 改进：`?view=build-cache` 深链、页面内刷新入口与视图切换回调均已接线，切换视图时按页加载对应数据
+
+非 Docker Hub 镜像代理拉取修复
+
+- 修复：ghcr.io / quay.io / mcr.microsoft.com / gcr.io / nvcr.io / docker.elastic.co 镜像拉取时绕过代理直连——`pull_image` 原仅对 Docker Hub 构造代理前缀候选，现扩展为所有已知 registry 均优先经本代理走对应类型节点，未知 registry 保持直连
+- 改进：`get_candidate_proxies` 无可用节点时的兜底源由硬编码 `registry-1.docker.io` 改为按镜像 registry 前缀选对应官方源（ghcr.io/quay.io/...），避免非 Hub 镜像误落到 Docker Hub；同步新增 `is_known_registry` / `DEFAULT_REGISTRY_HOST_BY_TYPE` 统一 registry 识别
+
+部署方式拆分（镜像 / 本地构建）
+
+- 改进：`docker-compose.yml` 移除 `build` 段，默认仅用 `docker.cnb.cool/1983shake/docker-assistant:latest` 镜像部署，无源码/Dockerfile 也能直接启动
+- 新增：`docker-compose.build.yml` 覆盖文件，仅含 `build` 段（context + BASE_IMAGE），本地有 Dockerfile 时执行 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build` 从源码构建；端口/挂载/环境变量继承主文件
+- 改进：README 部署章节区分「镜像部署」与「本地源码构建」两种方式，同步目录结构与启动命令
+
 ## [1.3.2] - 2026-11-25
 
 manifest 401 节点切换修复

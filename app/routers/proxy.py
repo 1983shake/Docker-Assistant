@@ -622,6 +622,26 @@ async def proxy_v2(path: str, request: Request) -> Response:
 
         speed_samples: list[tuple[float, int]] = []
 
+        # 顶栏实时速率：按时间窗口聚合流式 chunk，避免整层结束才采样
+        _speed_sample_interval = 0.5
+        _speed_last_ts = time.time()
+        _speed_pending_bytes = 0
+
+        def _sample_download_speed(n: int = 0, force: bool = False):
+            nonlocal _speed_last_ts, _speed_pending_bytes
+            if n > 0:
+                _speed_pending_bytes += n
+            if _speed_pending_bytes <= 0:
+                return
+            now = time.time()
+            if force or now - _speed_last_ts >= _speed_sample_interval:
+                try:
+                    traffic_logger.log_speed(bytes_downloaded=_speed_pending_bytes)
+                except Exception as e:
+                    logger.debug(f"记录实时速率失败: {e}")
+                _speed_pending_bytes = 0
+                _speed_last_ts = now
+
         def _update_speed_samples():
             now = time.time()
             speed_samples.append((now, total_downloaded))
@@ -647,6 +667,7 @@ async def proxy_v2(path: str, request: Request) -> Response:
             if recorded:
                 return
             recorded = True
+            _sample_download_speed(force=True)  # 冲刷尾部增量，避免末段速率丢失
             if total_downloaded <= 0:
                 return
             try:
@@ -665,6 +686,7 @@ async def proxy_v2(path: str, request: Request) -> Response:
         if warmup_buffer:
             total_downloaded += len(warmup_buffer)
             _update_speed_samples()
+            _sample_download_speed(len(warmup_buffer))
             yield warmup_buffer
             warmup_buffer = b""
 
@@ -704,6 +726,7 @@ async def proxy_v2(path: str, request: Request) -> Response:
                 first_chunk = False
                 total_downloaded += len(chunk)
                 _update_speed_samples()
+                _sample_download_speed(len(chunk))
 
                 if _is_blob_request and _is_low_speed():
                     speed_kb = _low_threshold / 1024.0

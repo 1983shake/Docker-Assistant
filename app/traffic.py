@@ -70,12 +70,20 @@ def _normalize_image(image: str) -> str:
     return image
 
 
+def log_speed(bytes_downloaded: int = 0, bytes_uploaded: int = 0) -> None:
+    """仅更新内存速率滑动窗口（不写 DB）。
+
+    流式下载按 chunk 周期性调用，使顶栏速度在下载过程中实时有效；
+    与 log_traffic 的 DB 流量统计分离，避免整层结束时重复计入导致虚高。
+    """
+    if bytes_downloaded <= 0 and bytes_uploaded <= 0:
+        return
+    _recent_speeds.append((time.time(), max(0, int(bytes_downloaded)), max(0, int(bytes_uploaded))))
+
+
 def log_traffic(bytes_downloaded: int = 0, bytes_uploaded: int = 0, node_id: int = None):
     if bytes_downloaded <= 0 and bytes_uploaded <= 0 and node_id is None:
         return
-
-    if bytes_downloaded > 0 or bytes_uploaded > 0:
-        _recent_speeds.append((time.time(), max(0, int(bytes_downloaded)), max(0, int(bytes_uploaded))))
 
     today_str = get_shanghai_time().date().isoformat()
 

@@ -68,7 +68,7 @@ async def index(request: Request):
         {
             "app_name": APP_INFO["name"],
             "app_tagline": APP_INFO["tagline"],
-            "app_version": APP_INFO["version"],
+            "app_version": APP_INFO["display_version"],
             "start_year": APP_INFO["start_year"],
             "repo": APP_INFO["repo"],
             "current_year": datetime.now().year,
