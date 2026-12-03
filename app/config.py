@@ -48,6 +48,8 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "low_speed_threshold": 131072,
         "low_speed_duration": 15.0,
         "warmup_seconds": 5.0,
+        "blob_verify_digest": True,
+        "blob_inline_verify_bytes": 8388608,
     },
     "access": {
         "ip_whitelist": [],
@@ -208,6 +210,12 @@ class ProxyConfig(BaseModel):
     low_speed_threshold: int = 131072
     low_speed_duration: float = 15.0
     warmup_seconds: float = 5.0
+    # blob 完整性校验：按请求路径中的 sha256 摘要校验实际收到的内容，
+    # 防止上游返回截断/污染内容却被当作完整数据转发给 Docker daemon
+    blob_verify_digest: bool = True
+    # 小 blob 完整缓冲校验上限（字节）。小于该值且上游声明了 Content-Length 时，
+    # 先整体读入并校验摘要，通过后才响应；0 表示关闭该模式
+    blob_inline_verify_bytes: int = 8388608
 
 
 class AccessConfig(BaseModel):

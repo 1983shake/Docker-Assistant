@@ -1418,6 +1418,37 @@
 
                         <div class="bg-white rounded-lg p-4 border">
                             <h4 class="text-sm font-bold text-gray-700 mb-3">
+                                blob 完整性校验
+                                <span class="text-[10px] text-gray-400 font-normal ml-1">（防止上游返回截断内容）</span>
+                            </h4>
+                            <p class="text-[11px] text-gray-500 mb-3 leading-relaxed">
+                                daemon 按 manifest 声明的大小校验 blob。上游若返回被截断的内容，
+                                daemon 会报 <span class="font-mono">short read: expected N bytes but got M</span>。<br>
+                                开启后代理用 blob 路径里的 sha256 摘要核对实际收到的内容，
+                                <b>校验不通过直接换下一个节点重试</b>，坏内容不会交给 daemon。
+                            </p>
+                            <div class="grid grid-cols-2 gap-4">
+                                <div>
+                                    <label class="block text-xs font-medium text-gray-600 mb-1">启用摘要校验</label>
+                                    <label class="flex items-center gap-2 mt-2 cursor-pointer">
+                                        <input v-model="configForm.proxy.blob_verify_digest" type="checkbox"
+                                            class="w-4 h-4 text-blue-600 border-gray-300 rounded">
+                                        <span class="text-xs text-gray-500">校验 blob 内容完整性</span>
+                                    </label>
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-medium text-gray-600 mb-1">整体缓冲校验上限（MB）</label>
+                                    <input :value="Math.round((configForm.proxy.blob_inline_verify_bytes || 0) / 1048576)"
+                                        @input="configForm.proxy.blob_inline_verify_bytes = Math.max(0, parseInt($event.target.value, 10) || 0) * 1048576"
+                                        type="number" min="0" step="1"
+                                        class="w-full border border-gray-200 rounded px-3 py-1.5 text-sm focus:outline-none focus:border-blue-500">
+                                    <p class="text-[11px] text-gray-400 mt-1">默认 8 MB；超过该体积的层仍走流式终态核对</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="bg-white rounded-lg p-4 border">
+                            <h4 class="text-sm font-bold text-gray-700 mb-3">
                                 自动拉取
                                 <span class="text-[10px] text-amber-600 font-normal ml-1">(interval 需重启)</span>
                             </h4>
@@ -1902,6 +1933,8 @@
                                     low_speed_threshold: 131072,
                                     low_speed_duration: 15.0,
                                     warmup_seconds: 5.0,
+                                    blob_verify_digest: true,
+                                    blob_inline_verify_bytes: 8388608,
                                 },
                                 access: { ip_whitelist: [], image_whitelist_regex: '', image_blacklist_regex: '' },
                                 auto_fetch: { enabled: true, interval_minutes: 1440, api_url: 'https://status.anye.xyz', registry_types: [], filters: { selectable: true, access: 'public' } },

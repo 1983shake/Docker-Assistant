@@ -1,0 +1,44 @@
+# ============================================================
+#  Docker 构建上下文排除清单
+# ============================================================
+#  作用：减小 `docker build` 的上下文体积。
+#  Dockerfile 只 COPY 了 requirements.txt 与 app/，其余文件对镜像无用，
+#  但会被一并发送给构建器 —— 在 NAS（飞牛 / 群晖等）或远程构建时
+#  上传上下文往往是耗时的大头（.git + docs + backup 合计近 10MB）。
+# ============================================================
+
+# 版本控制与工作区元数据
+.git
+.gitignore
+.github
+.cnb.yml
+.workbuddy
+
+# 文档与备份（非运行时必需）
+docs
+backup
+LICENSE.txt
+README.md
+CHANGELOG.md
+
+# 运行时产生的目录（宿主挂载进容器，不应进镜像）
+config
+data
+
+# 其它 compose 文件（仅主 compose 会被使用）
+docker-compose.build.yml
+docker-compose.fnos-build.yml
+
+# Python 缓存与虚拟环境
+__pycache__
+*.py[cod]
+*.egg-info
+.venv
+venv
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# 日志与临时文件
+*.log
+*.log.*

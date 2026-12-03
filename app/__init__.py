@@ -27,10 +27,10 @@ import re
 #  __test_sequence__  测试版序号（正式版恒为 0）
 #  __docker_tag__     镜像正式标签（与 CI 构建版本一致）
 # ============================================================
-__version__ = "1.3.4"
+__version__ = "1.3.5"
 __release_status__ = "formal"
 __test_sequence__ = 0
-__docker_tag__ = "1.3.4"
+__docker_tag__ = "1.3.5"
 
 
 # ============================================================
@@ -49,8 +49,8 @@ APP_LICENSE = "GPL-3.0"
 def get_display_version() -> str:
     """返回面向用户展示的版本号（唯一来源仍为上方四字段）。
 
-    测试版：V{version}-T{test_sequence}（如 V1.3.4-T1）
-    正式版：V{version}（如 V1.3.4）
+    测试版：V{version}-T{test_sequence}（如 V1.3.5-T1）
+    正式版：V{version}（如 V1.3.5）
     """
     base = f"V{__version__}"
     if __release_status__ == "test" and __test_sequence__ > 0:

@@ -18,7 +18,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-> 测试版本记录：正式发版前的改动累积于此。发版时整段转为正式版本记录。
+> 后续改动累积于此；正式发版时整段转为正式版本记录。
+
+## [1.3.5] - 2026-12-03
+
+Docker Registry blob 完整性校验 · 飞牛容器（fnOS）本地构建部署 · 正式版
+
+blob 完整性校验（修复 daemon 拉取失败）
+
+修复上游返回截断内容导致拉取失败
+
+- 修复：blob 预热测速不再「窗口内提前结束就无条件放行」—— 旧逻辑把「上游提前 EOF / 响应体被截断」误判为预热通过，截断内容被当作完整 blob 转发给 Docker daemon，daemon 最终报 `short read: expected 15211 bytes but got 4498: unexpected EOF`
+- 修复：新增 blob 内容完整性校验 —— 利用 blob 请求路径里现成的 sha256 摘要核对实际收到的内容；小 blob（默认 ≤ 8 MB）先整体缓冲、校验通过才响应，**校验不通过直接换下一个候选节点重试**，坏内容绝不交给 daemon；超大层走流式转发，转发结束时用滚动 sha256 做终态核对，不一致则记录失败并熔断节点
+- 修复：blob 路径的 HTTP 404 不再被当成「成功采用此节点」并原样透传给 daemon，改为换下一个候选节点；所有节点都回 404 时按 registry 语义返回 `404 BLOB_UNKNOWN`（manifest 路径同样返回 `404 MANIFEST_UNKNOWN`）
+- 修复：流式阶段的读超时 / 上游提前断流 / 传输异常分支此前从不熔断节点，坏节点在后续拉取中被反复优先选中；现按超时、截断、异常分别熔断并做 blob 级冷却
+- 修复：预热窗口内读取停滞时，`wait_for` 取消异步生成器导致剩余响应流丢失却仍被放行；现判定为失败并换源，避免转发被截短的响应体
+- 改进：已通过完整性校验的 blob 回填真实 `Content-Length`，daemon 可自行发现长度异常
+- 改进：`referrers` 路径的 404 日志措辞改为「该镜像无 referrers，属正常语义」，不再与真实故障混淆
+- 新增：配置项 `proxy.blob_verify_digest`（摘要校验开关，默认开）与 `proxy.blob_inline_verify_bytes`（整体缓冲校验上限，默认 8 MB，0 表示关闭），配置页「blob 完整性校验」卡片可改
+- 工程：新增 `tests/test_blob_integrity.py` 定向回归自测（本地桩上游模拟「自洽截断 / 提前断流 / 流式截断 / 全员 404」四种场景，21 项断言全部通过）
+
+飞牛 compose 文件名调整
+
+- 改进：飞牛专用 compose 文件名由 `docker-compose.fnos.yml` 改为 `docker-compose.fnos-build.yml`，突出「本地构建」用途，避免与通用镜像部署混淆；README「飞牛容器（fnOS）部署」章节内的文件引用、目录结构与项目创建字段表已同步更新
+- 改进：compose 文件头注释、`.dockerignore` 排除项与新版本 CHANGELOG 中的文件名引用同步更正，避免旧名残留
+
+飞牛容器（fnOS）本地构建部署
+
+新增飞牛专用 Compose 文件
+
+- 新增：`docker-compose.fnos-build.yml` —— 面向飞牛 NAS「Docker → 项目」界面的**单文件自包含**本地构建部署配置，把 `build` 段内联（飞牛界面只接受一份 compose 文件，不支持 `-f a.yml -f b.yml` 叠加）
+- 新增：README「飞牛容器（fnOS）部署」章节 —— 源码目录准备（文件管理 / SMB 拷贝 ZIP 与 SSH `git clone` 两种上传方式）、飞牛项目创建步骤、端口冲突、绑定路径缺失、基础镜像拉不动等专属注意事项
+- 改进：`build.args.BASE_IMAGE` 默认走 DaoCloud 代理（飞牛在国内拉 Docker Hub 常常很慢），并注释列出 1ms / 1Panel / 阿里云等可替换地址；构建产物打本地标签 `docker-assistant:local`，便于在飞牛镜像列表中识别
+- 改进：compose 文件**不写顶层 `version:` 字段** —— 飞牛使用 Compose v2，该字段已废弃会告警 `the attribute 'version' is obsolete`
+
+缩小构建上下文
+
+- 新增：`.dockerignore` —— 排除 `.git`、`docs`、`backup`、`.workbuddy`、`config`、`data`、Python 缓存等对镜像无用的内容；Dockerfile 仅 COPY `requirements.txt` 与 `app/`，其余文件本不必进入构建上下文，而在 NAS（飞牛 / 群晖）或远程构建时上传上下文往往是耗时的大头，上下文体积由近 10MB 降至约 100KB
 
 ## [1.3.4] - 2026-11-30
 

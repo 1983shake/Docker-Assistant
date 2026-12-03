@@ -1,0 +1,71 @@
+# ============================================================================
+#  飞牛容器（fnOS）本地构建部署
+# ============================================================================
+#
+#  用途：在飞牛 NAS 的「Docker → 项目（Compose）」里，用**本地源码构建**方式
+#        部署 Docker-Assistant。
+#
+#  为什么单独一份文件（而不是用 docker-compose.yml + docker-compose.build.yml 叠加）：
+#    - 飞牛容器的 Compose 界面只接受**一份** compose 文件，不支持 `-f a.yml -f b.yml`
+#      叠加；所以这里把 build 段**内联**进来，成为单文件自包含版本。
+#    - 飞牛用的是 Compose v2，顶层 `version:` 字段已废弃（会告警
+#      "the attribute `version` is obsolete"），本文件因此**不写** version。
+#
+#  使用步骤（飞牛 NAS）：
+#    1. 把整个仓库放到 NAS 的共享目录，例如 /vol1/1000/docker/docker-assistant
+#       （Dockerfile、requirements.txt、app/ 必须与本文件同级的目录下）
+#    2. 飞牛「Docker → 项目 → 新建项目」
+#         · 项目名称：docker-assistant
+#         · 项目路径：/vol1/1000/docker/docker-assistant
+#         · 配置文件：选择本文件（docker-compose.fnos-build.yml），或粘贴其内容
+#    3. 点「部署」。首次会先拉取基础镜像再构建，约 3-10 分钟（取决于网速）
+#    4. 浏览器访问 http://<NAS 的 IP>:8000
+#
+#  注意事项：
+#    - 端口 8000 若与 NAS 上已有服务冲突，改下面 ports 的左侧数字。
+#    - 容器需要挂载 /var/run/docker.sock 才能管理容器；这等同宿主机 root 权限，
+#      请只在可信网络内使用并设置强口令。
+#    - 首次访问后到「Web 后台 → 配置文件」修改管理后台账号密码。
+# ============================================================================
+
+services:
+  docker-assistant:
+    # ------------------------------------------------------------------
+    # 本地源码构建（飞牛 Compose 界面会自动执行 build）
+    # ------------------------------------------------------------------
+    build:
+      # 构建上下文为项目根目录 —— Dockerfile、requirements.txt、app/ 需与其同级
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 基础镜像。默认走国内公共代理（DaoCloud），飞牛在国内拉 Docker Hub 常常很慢。
+        #
+        # 换成其他可用地址（按需替换）：
+        #   - DaoCloud 代理：       docker.m.daocloud.io/library/python:3.12.10-slim
+        #   - 1ms 代理：            docker.1ms.run/library/python:3.12.10-slim
+        #   - 1Panel 代理：         docker.1panel.live/library/python:3.12.10-slim
+        #   - 阿里云个人加速器：     <your-id>.mirror.aliyuncs.com/library/python:3.12.10-slim
+        #   - 直连官方 Docker Hub： python:3.12.10-slim
+        BASE_IMAGE: docker.m.daocloud.io/library/python:3.12.10-slim
+    # 构建产物打上本地标签，便于在飞牛「镜像」列表里识别（不会去拉远端镜像）
+    image: docker-assistant:local
+
+    container_name: docker-assistant
+    restart: unless-stopped
+
+    ports:
+      # 若 8000 端口冲突，改这一行的左侧
+      - "8000:8000"
+
+    volumes:
+      # Docker Socket：容器管理 / 容器更新功能必需（等同宿主机 root 权限）
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # 配置与数据持久化（相对项目路径，飞牛 Compose 项目下自动创建）
+      - ./config:/app/config
+      - ./data:/app/data
+
+    environment:
+      # 若需改时区，改这一行
+      - TZ=Asia/Shanghai
+      - CONFIG_DIR=/app/config
+      - DATA_DIR=/app/data

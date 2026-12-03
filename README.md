@@ -200,6 +200,70 @@ docker pull <host>:8000/library/nginx:latest
 
 ---
 
+## 飞牛容器（fnOS）部署
+
+飞牛 NAS 的「Docker → 项目」界面支持用 Compose 项目部署，也支持**本地源码构建**。仓库已提供一份面向飞牛的专用 compose：`docker-compose.fnos-build.yml`。
+
+### 为什么单独提供 fnOS 版本
+
+飞牛的 Compose 界面**只接受一份 compose 文件**，不支持 `docker compose -f a.yml -f b.yml` 叠加。所以 `docker-compose.fnos-build.yml` 是一份**单文件自包含**版本：
+
+| 项目 | `docker-compose.yml`（通用） | `docker-compose.fnos-build.yml`（飞牛） |
+| --- | --- | --- |
+| 镜像来源 | 拉取远端 `:latest` | **本地源码构建**（内联 `build` 段） |
+| 顶层 `version:` | 不写 | 不写（飞牛用 Compose v2，该字段已废弃会告警） |
+| 用法 | `docker compose -f ... up -d --build` | 飞牛「项目」界面直接选用本文件 |
+
+### 1. 准备源码目录
+
+把仓库放到 NAS 的共享目录下，例如 `/vol1/1000/docker/docker-assistant`：
+
+```
+/vol1/1000/docker/docker-assistant/
+├── docker-compose.fnos-build.yml   ← 在飞牛「项目」界面选这个文件
+├── Dockerfile
+├── requirements.txt
+├── app/
+├── config/                   ← 首次启动自动生成 config.yaml
+└── data/                     ← 存放数据库与日志
+```
+
+上传源码的两种方式：
+
+- **文件管理 / SMB**：下载仓库 ZIP 解压后拷进共享文件夹。**注意** `Dockerfile`、`requirements.txt`、`app/` 必须与 compose 文件**同级**，不能多套一层目录。
+- **SSH 终端**（推荐，带 git 时）：
+
+  ```bash
+  cd /vol1/1000/docker
+  git clone https://github.com/1983shake/Docker-Assistant.git docker-assistant
+  ```
+
+### 2. 创建项目
+
+飞牛「Docker」→「项目」→「新建项目」：
+
+| 字段 | 填写内容 |
+| --- | --- |
+| 项目名称 | `docker-assistant` |
+| 项目路径 | `/vol1/1000/docker/docker-assistant` |
+| 配置文件 | 选 `docker-compose.fnos-build.yml`（或直接粘贴其内容） |
+
+点「部署」。首次会先拉取基础镜像再构建，约 **3-10 分钟**（取决于网速），构建完成后容器自动启动。
+
+### 3. 访问
+
+浏览器打开 `http://<NAS 的 IP>:8000`，默认账号 `admin` / `change_me`（**请务必修改**）。
+
+### 飞牛专属注意事项
+
+- **端口冲突**：`8000` 若已被 NAS 上其它服务占用，改 `docker-compose.fnos-build.yml` 中 `ports` 的**左侧**数字（容器内端口不要动），改完重新部署。
+- **绑定挂载路径不存在会失败**：飞牛上 `config/` 与 `data/` 用的是相对路径（相对项目目录），Compose 会自动创建；若报 `bind source path does not exist`，手动建一下这两个目录即可。
+- **基础镜像拉不动**：`build.args.BASE_IMAGE` 默认走 DaoCloud 代理；若仍拉不动，换成 `docker.1ms.run` 或 `docker.1panel.live` 的同路径地址。
+- **Docker Socket 权限**：挂载 `/var/run/docker.sock` 等同宿主机 root 权限，务必在可信网络内使用并设置强口令。
+- **构建上下文体积**：仓库根目录的 `.dockerignore` 已排除 `.git`、`docs`、`backup` 等非必需内容，把构建上下文从近 10MB 压到约 100KB，显著缩短 NAS 上的上传与构建时间。
+
+---
+
 ## 客户端接入
 
 ### 单台 Docker 主机（本机 / 局域网）
@@ -465,6 +529,7 @@ docker compose up -d
 
 | 版本    | 日期         | 概要                                   |
 | ----- | ---------- | ------------------------------------ |
+| 1.3.5 | 2026-12-03 | blob 完整性校验 · daemon short read 修复 · 飞牛本地构建部署 |
 | 1.3.4 | 2026-11-30 | 拉取速率采样解耦 · 代理 loopback 回退 |
 | 1.3.3 | 2026-11-30 | 挂载下发重写 · 版本号测试标识 · 拉取提速 · 构建缓存独立页 |
 | 1.3.2 | 2026-11-25 | manifest 401 节点切换修复                     |
