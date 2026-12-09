@@ -19,7 +19,8 @@ from app.db import engine, ProxyNode, get_shanghai_time
 from app.docker_service import docker_service, PullCancelled
 from app.registry import (
     DOCKER_HUB_REGISTRIES,
-    get_remote_digests_multi,
+    get_remote_digests_multi_detailed,
+    get_remote_manifest_infos_multi,
     parse_image_reference,
 )
 from app import traffic as traffic_logger
@@ -317,6 +318,152 @@ def _save_state() -> None:
 
 
 # ============================================================
+#  更新状态判定（分级）
+# ============================================================
+#  说明：
+#    「本地镜像缺少 RepoDigest」不是一个笼统的「状态未知」，而是三类不同情形：
+#      1. local_only —— 本地构建 / docker load 导入，压根没有上游 provenance；
+#                      与远端无可比对象，属于「不适用」，不是「未知」。
+#      2. proxied   —— 经镜像站/代理拉取，RepoDigests 记录的是代理地址；
+#                      代理通常原样透传上游 manifest，故 digest 仍可比。
+#      3. content_mismatch —— 内容级比对（config digest）发现本地与远端确实不同。
+#
+#  状态取值：
+#    latest          已是最新
+#    update_available 有更新
+#    local_only      本地构建/导入镜像，无上游可比对象（不参与自动更新）
+#    no_upstream     远端无此标签（本地为唯一来源）
+#    unknown_remote  远程不可达
+#    unknown_local   本地镜像信息不可读
+#    pinned          引用已固定 digest，无需更新
+
+STATUS_LATEST = "latest"
+STATUS_UPDATE_AVAILABLE = "update_available"
+STATUS_LOCAL_ONLY = "local_only"
+STATUS_NO_UPSTREAM = "no_upstream"
+STATUS_UNKNOWN_REMOTE = "unknown_remote"
+STATUS_UNKNOWN_LOCAL = "unknown_local"
+
+
+def _decide_update_state(
+    local_info: Optional[Dict[str, Any]],
+    local_digest: Optional[str],
+    remote_digest: Optional[str],
+    remote_config_digest: Optional[str],
+    remote_error: Optional[str],
+) -> Dict[str, Any]:
+    """根据本地/远程信息判定更新状态。
+
+    参数：
+      local_info           本地镜像信息（docker_service.get_local_image_info）
+      local_digest         本地可用于比对的 repo digest（可能为 None）
+      remote_digest        远程 manifest digest（可能为 None）
+      remote_config_digest 远程平台 config digest（可能为 None）
+      remote_error         远程失败原因：not_found / auth / unreachable / None
+
+    返回 {"status", "update_available", "note", "method"}：
+      - status           状态取值（见上方常量）
+      - update_available 是否可更新
+      - note             面向用户的说明（可为 None）
+      - method           判定依据（repo_digest / config_digest / none）
+    """
+    # ---- 本地镜像不可读 ----
+    if local_info is None:
+        return {
+            "status": STATUS_UNKNOWN_LOCAL,
+            "update_available": False,
+            "note": "本地镜像信息不可读，无法判定",
+            "method": "none",
+        }
+
+    origin = local_info.get("origin") or "local_built"
+
+    # ---- 本地构建 / 导入镜像：没有上游 provenance ----
+    if origin == "local_built":
+        return {
+            "status": STATUS_LOCAL_ONLY,
+            "update_available": False,
+            "note": "本地构建/导入镜像，无上游 digest 可比对（不参与自动更新）",
+            "method": "none",
+        }
+
+    # ---- 远程不可达：与「远端无此标签」严格区分 ----
+    if remote_error in ("unreachable", "auth"):
+        return {
+            "status": STATUS_UNKNOWN_REMOTE,
+            "update_available": False,
+            "note": "无法获取远程 digest（网络或 registry 不可达）",
+            "method": "none",
+        }
+
+    # ---- 远端无此标签：本地是唯一来源 ----
+    if remote_error == "not_found":
+        return {
+            "status": STATUS_NO_UPSTREAM,
+            "update_available": False,
+            "note": "远端仓库无此标签，本地为唯一来源",
+            "method": "none",
+        }
+
+    # ---- 已有可比 digest：先按 repo digest 比对 ----
+    if local_digest and remote_digest:
+        if local_digest == remote_digest:
+            return {
+                "status": STATUS_LATEST,
+                "update_available": False,
+                "note": None,
+                "method": "repo_digest",
+            }
+        # digest 不同：可能是 manifest 重建（如加 attestation）导致 list digest 变化，
+        # 而平台镜像内容未变 —— 用 config digest 复核，避免误报「有更新」。
+        if remote_config_digest and local_info.get("image_id"):
+            if local_info["image_id"] == remote_config_digest:
+                return {
+                    "status": STATUS_LATEST,
+                    "update_available": False,
+                    "note": "上游 manifest 摘要已变，但本地镜像内容一致",
+                    "method": "config_digest",
+                }
+            return {
+                "status": STATUS_UPDATE_AVAILABLE,
+                "update_available": True,
+                "note": None,
+                "method": "config_digest",
+            }
+        # 无法做内容级复核：digest 不同即视为有更新（保守策略）
+        return {
+            "status": STATUS_UPDATE_AVAILABLE,
+            "update_available": True,
+            "note": None,
+            "method": "repo_digest",
+        }
+
+    # ---- 本地 digest 缺失但远端可达：走内容级比对 ----
+    if remote_config_digest and local_info.get("image_id"):
+        if local_info["image_id"] == remote_config_digest:
+            return {
+                "status": STATUS_LATEST,
+                "update_available": False,
+                "note": "本地无 RepoDigest，但镜像内容与上游一致",
+                "method": "config_digest",
+            }
+        return {
+            "status": STATUS_UPDATE_AVAILABLE,
+            "update_available": True,
+            "note": None,
+            "method": "config_digest",
+        }
+
+    # ---- 远端可达但拿不到任何可比摘要 ----
+    return {
+        "status": STATUS_UNKNOWN_REMOTE,
+        "update_available": False,
+        "note": "无法获取远程 digest（网络或 registry 不可达）",
+        "method": "none",
+    }
+
+
+# ============================================================
 #  辅助
 # ============================================================
 def _short_digest(d: Optional[str]) -> str:
@@ -393,6 +540,10 @@ async def check_one(
         "update_available": False,
         "note": None,
         "error": None,
+        "check_state": None,
+        "check_method": None,
+        "origin": None,
+        "origin_note": None,
         "slot": slot,
     }
 
@@ -413,11 +564,11 @@ async def check_one(
         if manual:
             progress.update(task_key, done=30, message="查询本地 / 远程 digest…")
 
-        # 本地 digest 与远程 digest 相互独立，并行查询（耗时取二者较大值）
-        local_task = loop.run_in_executor(None, docker_service.get_local_digest, target_ref)
+        # 本地镜像信息与远程 digest 相互独立，并行查询（耗时取二者较大值）
+        local_task = loop.run_in_executor(None, docker_service.get_local_image_info, target_ref)
         remote_task = loop.run_in_executor(
             None,
-            lambda: get_remote_digests_multi(
+            lambda: get_remote_digests_multi_detailed(
                 target_ref,
                 mirrors_for_check,
                 (cfg.updater.registry_username or "").strip() or None,
@@ -425,25 +576,94 @@ async def check_one(
                 use_direct,
             ),
         )
-        local_digest, (remote_digest, source) = await asyncio.gather(local_task, remote_task)
+        local_info, (remote_digest, source, remote_error) = await asyncio.gather(local_task, remote_task)
+
+        local_digest = (local_info or {}).get("digest")
         result["local_digest"] = local_digest
         result["remote_digest"] = remote_digest
         result["source"] = source
+        result["origin"] = (local_info or {}).get("origin")
+        result["origin_note"] = (local_info or {}).get("origin_note")
 
         if manual:
             progress.update(task_key, done=80, message="比较 digest…")
 
-        if remote_digest is None:
-            result["error"] = "无法获取远程 digest（网络或 registry 不可达）"
-        elif local_digest is None:
+        # 本地镜像不存在 → 目标镜像需拉取
+        if local_info is None:
             exists = await loop.run_in_executor(None, docker_service.image_exists, target_ref)
             if not exists:
                 result["update_available"] = True
+                result["check_state"] = STATUS_UPDATE_AVAILABLE
+                result["check_method"] = "none"
                 result["note"] = "本地不存在目标镜像，可拉取"
             else:
-                result["note"] = "本地镜像缺少 RepoDigest，状态未知"
+                # 目标 tag 存在但取不到 attrs（极少见的 daemon 异常）
+                result["check_state"] = STATUS_UNKNOWN_LOCAL
+                result["check_method"] = "none"
+                result["note"] = "本地镜像信息不可读，无法判定"
         else:
-            result["update_available"] = local_digest != remote_digest
+            # 需要内容级比对时再取远程 manifest 的 config digest（懒加载）
+            # 触发条件：
+            #   a) 本地没有可比 digest          → 只能靠内容比对
+            #   b) 远程 digest 缺失              → 补齐远程摘要
+            #   c) 两者都有但不相等              → 需复核，排除「上游仅重建 manifest」
+            #      （加 attestation / 重签导致 list digest 变化，而平台镜像内容未变）
+            # 注意 a) 与本地构建镜像互斥：local_built 已在判定函数里提前收敛，
+            # 不会再走到这里。
+            remote_config_digest = None
+            need_content_check = (
+                local_digest is None
+                or remote_digest is None
+                or local_digest != remote_digest
+            )
+            if need_content_check and remote_error != "unreachable" and remote_error != "auth":
+                if manual:
+                    progress.update(task_key, done=88, message="查询远程 manifest 内容摘要…")
+                os_type = (local_info.get("os") or "").strip() or None
+                arch = (local_info.get("architecture") or "").strip() or None
+                variant = (local_info.get("variant") or "").strip() or None
+                # resolve_config=True：仅多架构 list 需要再取一次子 manifest，
+                # 单架构 manifest 的 config digest 就在同一个响应里。
+                manifest_info, _msource = await loop.run_in_executor(
+                    None,
+                    lambda: get_remote_manifest_infos_multi(
+                        target_ref,
+                        mirrors_for_check,
+                        (cfg.updater.registry_username or "").strip() or None,
+                        (cfg.updater.registry_password or "").strip() or None,
+                        use_direct,
+                        os_type,
+                        arch,
+                        variant,
+                        True,
+                    ),
+                )
+                if manifest_info:
+                    remote_config_digest = manifest_info.get("config_digest")
+                    # 远程 manifest 的 digest 比 HEAD 更权威，补齐缺失值
+                    if not remote_digest and manifest_info.get("digest"):
+                        remote_digest = manifest_info["digest"]
+                        result["remote_digest"] = remote_digest
+                        source = source or _msource
+                        result["source"] = source
+
+            decision = _decide_update_state(
+                local_info,
+                local_digest,
+                remote_digest,
+                remote_config_digest,
+                remote_error,
+            )
+            result["check_state"] = decision["status"]
+            result["check_method"] = decision["method"]
+            result["update_available"] = decision["update_available"]
+            if decision["note"]:
+                result["note"] = decision["note"]
+
+            # 远端完全不可达 → 保留原有错误语义
+            if decision["status"] == STATUS_UNKNOWN_REMOTE:
+                result["error"] = "无法获取远程 digest（网络或 registry 不可达）"
+                result["note"] = None
 
         if result.get("error"):
             logger.warning("%s[%s] 检查失败：%s", prefix, name, result["error"])
@@ -570,7 +790,7 @@ async def run_check_all() -> List[Dict[str, Any]]:
 # ============================================================
 #  容器更新
 # ============================================================
-async def perform_update(container_name: str, cfg=None) -> Dict[str, Any]:
+async def perform_update(container_name: str, cfg=None, allow_local_override: bool = False) -> Dict[str, Any]:
     if container_name in running_updates:
         raise HTTPException(status_code=409, detail=f"{container_name} 正在更新中")
 
@@ -601,6 +821,45 @@ async def perform_update(container_name: str, cfg=None) -> Dict[str, Any]:
             return container, target, mirrors, reason, pull_use_mirror
 
         container, target, mirrors, reason, pull_use_mirror = await loop.run_in_executor(None, _prepare)
+
+        # ============================================================
+        #  本地构建镜像保护
+        #    本地构建 / docker load 导入的镜像没有上游 provenance，
+        #    拉取同名镜像会用上游内容覆盖用户自己的构建产物。
+        #    默认拒绝更新，除非调用方显式 allow_local_override。
+        # ============================================================
+        if not allow_local_override:
+            local_info = await loop.run_in_executor(
+                None, docker_service.get_local_image_info, target
+            )
+            if local_info and local_info.get("origin") == "local_built":
+                # 远端确实有同名标签 → 拉取会覆盖本地构建；远端没有 → 拉取必然失败
+                remote_info, _rs = await loop.run_in_executor(
+                    None,
+                    lambda: get_remote_manifest_infos_multi(
+                        target,
+                        mirrors,
+                        (cfg.updater.registry_username or "").strip() or None,
+                        (cfg.updater.registry_password or "").strip() or None,
+                        bool(cfg.updater.use_direct),
+                    ),
+                )
+                if remote_info:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"{container_name} 使用的是本地构建镜像（{target}），"
+                            "更新会用上游镜像覆盖本地构建产物，已阻止。"
+                            "如需确认覆盖，请在镜像管理页手动拉取后重建容器。"
+                        ),
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"{container_name} 使用的是本地构建镜像（{target}），"
+                        f"远端仓库无此标签，无法更新。"
+                    ),
+                )
 
         if _is_cancelled(container_name):
             raise PullCancelled()

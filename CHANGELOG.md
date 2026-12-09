@@ -20,6 +20,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > 后续改动累积于此；正式发版时整段转为正式版本记录。
 
+
+## [1.3.7] - 2026-12-09
+
+转正式版 · 容器列表加载修复与本地镜像分级判定集成
+
+把测试版 V1.3.6-T2/T3 的两项修复集成并转正：
+
+- 修复：容器列表在后端响应失败或缓慢时会永远停留在「加载中…」—— `refreshContainers()` 的 `catch` 此前完全静默，任何失败（HTTP 500、网络中断、daemon 不可达）都不会更新表格，用户只能看到永远转圈。现失败时在表格内渲染明确的错误原因（含超时提示），并提供「刷新」按钮重试
+- 修复：轮询请求会无限叠加—— 前端每 10 秒轮询一次容器列表，但此前没有在途请求保护；一旦后端响应慢于 10 秒，新请求持续压入，最终耗尽服务端线程池，使列表彻底无法加载。现加 `_containersInFlight` 标志，同一时刻只允许一轮请求
+- 修复：前端请求无超时—— 现使用 `AbortController` 设置 8 秒超时（小于 10 秒轮询间隔），超时后主动中断并给出「请检查 Docker 服务是否可用」的可见提示
+- 修复：Docker daemon 不可达时 `/api/updater/containers` 返回裸 500 或长时间挂起—— `docker_service.list_containers()` 现把底层异常包装为 `DockerUnavailableError`，并在失败后重置客户端以便 daemon 恢复后自动重连；路由层用 `asyncio.wait_for` 设置 8 秒硬超时，两类失败统一返回结构化 503 + `detail`
+- 修复：容器列表渲染抛出 `localMeta is not defined`，导致上一版新增的「可见错误态」直接显示该异常 —— 原因是 `const localMeta = (() => {...})();` 被误插入到 `renderContainers` 的模板字符串内部，既作为文本输出，又在后续的插值求值时因变量未声明而抛 `ReferenceError`。现把声明移到 `return` 之前
+- 新增：`tests/test_container_list_load.py`（后端异常包装/成功路径/前后端契约）与 `tests/test_container_list_frontend.js`（成功路径/并发保护/可见错误/超时/运行时渲染），用桩验证修复行为
+- 集成：V1.3.6 的「本地镜像缺少 RepoDigest 的分级降级判定」全部能力（来源识别、内容级比对、状态拆分、本地构建保护）一并转正
+
+## [1.3.6] - 2026-12-06
+
+容器更新检测 · 本地镜像缺少 RepoDigest 的分级降级判定 · 测试版
+
+修复「本地镜像缺少 RepoDigest，状态未知」
+
+- 修复：容器更新检测不再把「本地镜像缺少 RepoDigest」一律记为「状态未知」—— 该判定把三类本质不同的镜像（本地构建 / `docker load` 导入 / 经镜像站代理拉取）混为一谈，导致本地构建镜像永远无法判定更新状态，且用户无法区分「确实没有上游」与「远程查询失败」
+- 新增：本地镜像来源识别（`app/docker_service.py` 的 `get_local_image_info`）—— 依据 `RepoDigests` 条目中的 repo 名与源仓库是否匹配，区分三种来源：`pulled`（正常拉取，digest 可直接比对）、`proxied`（经镜像站/代理拉取，`RepoDigests` 记录的是代理地址而非源仓库）、`local_built`（本地构建或 `docker load` 导入，无上游 provenance）
+- 新增：内容级比对（config digest）—— 以本地镜像 Id（image config digest）与远程 manifest 的 `config.digest` 逐字节比对，判断本地与远端内容是否一致；多架构 manifest list 按 `os`/`architecture`/`variant` 选取平台子 manifest 后再取其 config digest（`app/registry.py` 的 `get_remote_manifest_info`）
+- 修复：上游仅重建 manifest（如追加 attestation / 重签）导致 manifest list digest 变化、而平台镜像内容未变时，旧逻辑误报「有更新」—— 现由内容级比对复核，判定为「已是最新」并注明「上游 manifest 摘要已变，但本地镜像内容一致」
+- 修复：远程查询的失败原因此前无法区分——registry 层 404（该标签确实不存在）与网络不可达/鉴权失败都被记为「拿不到 digest」，前者被误判成「远端无此标签」。现 `get_remote_digest_detailed` 区分 `not_found` / `auth` / `unreachable` 三类
+- 修复：镜像站返回 404（标签不存在）此前会被计入熔断失败次数，导致健康节点被误熔断 —— 404 是确定结论而非节点故障，现记为探测成功
+- 新增：检测状态拆分为可区分的取值 —— `latest`（已是最新）/ `update_available`（有更新）/ `local_only`（本地构建或导入镜像，无上游可比对象）/ `no_upstream`（远端无此标签）/ `unknown_remote`（远程不可达）/ `unknown_local`（本地镜像信息不可读），并附 `check_method`（`repo_digest` / `config_digest` / `none`）标明判定依据
+- 新增：本地构建镜像保护 —— 本地构建 / 导入镜像不参与自动更新；手动更新时若目标是本地构建镜像，返回 409 并说明原因，避免上游镜像覆盖用户自己的构建产物
+- 改进：检测结果新增 `origin` / `origin_note` / `check_state` / `check_method` 字段；前端容器列表展示「本地镜像」「无上游」独立徽标，鼠标悬停可见来源说明与判定依据，排序逻辑同步按新状态分级
+- 改进：远程 manifest 的 config digest 采用懒加载 —— 仅在摘要缺失或不一致时才额外请求，正常镜像的检测请求数不变
+- 工程：新增 `tests/test_update_state.py`（39 项断言）与 `tests/test_update_check_e2e.py`（24 项断言，端到端覆盖 `check_one` 全链路，含桩 registry 与桩 docker daemon），全部通过
+
 ## [1.3.5] - 2026-12-03
 
 Docker Registry blob 完整性校验 · 飞牛容器（fnOS）本地构建部署 · 正式版

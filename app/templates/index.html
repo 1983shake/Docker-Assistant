@@ -153,6 +153,8 @@
         .b-ok { color: #10b981; border-color: #10b981; }
         .b-err { color: #ef4444; border-color: #ef4444; }
         .b-cancel { color: #f97316; border-color: #f97316; }
+        .b-local { color: #8b5cf6; border-color: #8b5cf6; }
+        .b-noflow { color: #0ea5e9; border-color: #0ea5e9; }
 
         .img-badge {
             display: inline-flex; align-items: center; gap: 4px;
@@ -2773,7 +2775,16 @@
                         break;
                     case "status": v1 = c1.running ? 0 : 1; v2 = c2.running ? 0 : 1; break;
                     case "update": {
-                        const rank = (r) => r.error ? 2 : (r.update_available ? 0 : (r.remote_digest ? 1 : 3));
+                        // 排序优先级：有更新(0) > 错误(1) > 已最新(2) > 本地镜像/无上游(3) > 未检测(4)
+                        const rank = (r) => {
+                            if (!r) return 4;
+                            if (r.error) return 1;
+                            if (r.update_available) return 0;
+                            if (r.check_state === "latest") return 2;
+                            if (r.check_state === "local_only" || r.check_state === "no_upstream") return 3;
+                            if (r.remote_digest) return 2;
+                            return 4;
+                        };
                         v1 = rank(r1); v2 = rank(r2);
                         break;
                     }
@@ -2903,6 +2914,9 @@
                 }
                 else if (chk.error) updateCell = `<span class="updater-badge b-err" title="${escapeHtml(chk.error)}">错误</span>`;
                 else if (chk.update_available) updateCell = '<span class="updater-badge b-up">有更新</span>';
+                else if (chk.check_state === "local_only") updateCell = `<span class="updater-badge b-local" title="${escapeHtml(chk.note || "本地构建/导入镜像，无上游 digest 可比对（不参与自动更新）")}">本地镜像</span>`;
+                else if (chk.check_state === "no_upstream") updateCell = `<span class="updater-badge b-noflow" title="${escapeHtml(chk.note || "远端仓库无此标签，本地为唯一来源")}">无上游</span>`;
+                else if (chk.check_state === "latest") updateCell = `<span class="updater-badge b-ok" title="${escapeHtml(chk.note || "已是最新")}">已最新</span>`;
                 else if (chk.remote_digest) updateCell = '<span class="updater-badge b-ok">已最新</span>';
                 else updateCell = '<span class="updater-badge b-stop">未检测</span>';
 
@@ -2933,7 +2947,11 @@
                 if (c.updating) {
                     updateBtn = `<button class="upd-btn danger mini" data-name="${escapeHtml(c.name)}" data-role="cancel-update">取消</button>`;
                 } else {
-                    updateBtn = `<button class="upd-btn mini" data-name="${escapeHtml(c.name)}" data-role="update" ${canUpdate ? "" : "disabled"}>更新</button>`;
+                    const isLocalOnly = chk.check_state === "local_only";
+                    const updateTitle = isLocalOnly
+                        ? "本地构建/导入镜像：无上游 digest 可比对，更新会被阻止以免覆盖本地构建产物"
+                        : "拉取新镜像并在必要时重建容器";
+                    updateBtn = `<button class="upd-btn mini" data-name="${escapeHtml(c.name)}" data-role="update" title="${escapeHtml(updateTitle)}" ${canUpdate ? "" : "disabled"}>更新</button>`;
                 }
 
                 const changeTagBtn = `<button class="upd-btn ghost mini" data-name="${escapeHtml(c.name)}" data-role="change-tag" ${c.updating ? "disabled" : ""} title="更改检测/更新的目标 tag">tag</button>`;
@@ -2947,12 +2965,20 @@
                 }
                 const slotBadge = (chk.slot != null) ? `<span class="text-xs text-gray-400 ml-1" title="上次检测使用的并发槽位">· C${chk.slot}</span>` : "";
 
+                const localMeta = (() => {
+                    const bits = [];
+                    bits.push("本地: " + shortDigest(chk.local_digest));
+                    if (chk.origin_note) bits.push(chk.origin_note);
+                    if (chk.check_method === "config_digest") bits.push("按镜像内容比对");
+                    return bits.join(" · ");
+                })();
+
                 return `
                     <tr>
                         ${selectCell}
                         <td title="${escapeHtml(c.name)}"><strong>${escapeHtml(c.name)}</strong>${updating}<div class="text-xs text-gray-400">${escapeHtml(c.short_id)}</div></td>
                         <td class="tag-col-cell">${tagKindCell}</td>
-                        <td title="${escapeHtml(c.image || "")}"><code>${escapeHtml(c.image || "—")}</code><div class="text-xs text-gray-400">本地: ${shortDigest(chk.local_digest)}</div></td>
+                        <td title="${escapeHtml(c.image || "")}"><code>${escapeHtml(c.image || "—")}</code><div class="text-xs text-gray-400">${escapeHtml(localMeta)}</div></td>
                         <td class="target-cell" title="${escapeHtml(displayTarget)}"><code class="target-path">${escapeHtml(displayTarget)}</code><div class="target-meta" title="${escapeHtml(remoteMeta)}">${escapeHtml(remoteMeta)}</div></td>
                         <td>${runningBadge}</td>
                         <td>${updateCell}${slotBadge}</td>
@@ -2993,6 +3019,11 @@
             tbody.querySelectorAll('[data-role="update"]').forEach(btn => {
                 btn.addEventListener("click", async () => {
                     const name = btn.dataset.name;
+                    const chk = updState.results[name] || {};
+                    if (chk.check_state === "local_only") {
+                        if (!confirm(`容器 ${name} 使用的是本地构建/导入镜像。\n更新会用上游镜像覆盖本地构建产物，已阻止。\n如需确认覆盖，请到镜像管理页手动拉取后重建容器。`)) return;
+                        return;
+                    }
                     if (!confirm(`确认更新容器 ${name}？\n将拉取新镜像并在必要时重建容器。`)) return;
                     btn.disabled = true; btn.textContent = "更新中…";
                     try {
@@ -3080,12 +3111,28 @@
             updateSortIndicators("#updContainersTable", containerSort);
         }
 
+        // 轮询每 10s 一次；若后端响应更慢，必须避免请求叠加把线程池耗尽。
+        let _containersInFlight = false;
+        const CONTAINERS_FETCH_TIMEOUT_MS = 8000;
+
+        function showContainerLoadError(msg) {
+            const tbody = $("#updContainersBody");
+            if (!tbody) return;
+            tbody.innerHTML = `<tr><td colspan="8" class="text-center text-gray-400 py-8">容器列表加载失败：${escapeHtml(msg)}</td></tr>`;
+            setContainerCount(0);
+        }
+
         async function refreshContainers() {
+            if (_containersInFlight) return;
+            _containersInFlight = true;
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), CONTAINERS_FETCH_TIMEOUT_MS);
             try {
                 const [containers, results] = await Promise.all([
-                    api(`${U}/containers`),
-                    api(`${U}/results`),
+                    api(`${U}/containers`, { signal: ctrl.signal }),
+                    api(`${U}/results`, { signal: ctrl.signal }),
                 ]);
+                if (!Array.isArray(containers)) throw new Error("容器列表接口返回格式错误");
                 updState.containers = containers;
                 const names = new Set(containers.map(c => c.name));
                 for (const n of [...updState.selected]) if (!names.has(n)) updState.selected.delete(n);
@@ -3098,7 +3145,16 @@
                 syncCheckButton();
                 setContainerCount(containers.length);
                 if (window.__currentMainView === "containers") renderContainers();
-            } catch (e) { /* 静默 */ }
+            } catch (e) {
+                // 失败必须可见：否则 tbody 永远停留在初始的「加载中…」，用户以为在转圈。
+                const msg = (e && e.name === "AbortError")
+                    ? `请求超时（${CONTAINERS_FETCH_TIMEOUT_MS / 1000} 秒），请检查 Docker 服务是否可用`
+                    : ((e && e.message) || "未知错误");
+                showContainerLoadError(msg);
+            } finally {
+                clearTimeout(timer);
+                _containersInFlight = false;
+            }
         }
 
         async function batchUpdate() {

@@ -12,7 +12,7 @@ import docker
 from docker.errors import APIError, ImageNotFound, NotFound
 from docker.types import Mount
 
-from app.registry import is_known_registry, normalize_mirror
+from app.registry import is_known_registry, normalize_mirror, parse_image_reference
 from app.traffic import log_pull_speed
 
 logger = logging.getLogger("dockerassistant.docker")
@@ -20,6 +20,12 @@ logger = logging.getLogger("dockerassistant.docker")
 
 class PullCancelled(Exception):
     """拉取被用户主动取消。"""
+
+    pass
+
+
+class DockerUnavailableError(RuntimeError):
+    """Docker daemon 不可达或容器查询失败（区别于普通异常，便于路由层返回结构化错误）。"""
 
     pass
 
@@ -103,7 +109,15 @@ class DockerService:
         }
 
     def list_containers(self) -> List[Dict[str, Any]]:
-        return [self._container_to_dict(c) for c in self.client.containers.list(all=True)]
+        try:
+            return [self._container_to_dict(c) for c in self.client.containers.list(all=True)]
+        except DockerUnavailableError:
+            raise
+        except Exception as e:
+            logger.warning("读取容器列表失败: %s", e)
+            # daemon 可能已重启 / 连接已断，下次调用重建客户端
+            self._client = None
+            raise DockerUnavailableError(f"无法读取容器列表：{e}") from e
 
     def get_container_info(self, name: str) -> Optional[Dict[str, Any]]:
         """按名称直查单个容器（不存在返回 None）。
@@ -125,15 +139,109 @@ class DockerService:
         except ImageNotFound:
             return False
 
-    def get_local_digest(self, image_ref: str) -> Optional[str]:
+    # ------------------------------------------------------------------ #
+    #  本地镜像来源识别 + 内容级 digest
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _split_repo_digest(entry: str) -> Tuple[Optional[str], Optional[str]]:
+        """拆分 RepoDigests 条目 'repo@sha256:xxx' → (repo, digest)。"""
+        if not entry or "@" not in entry:
+            return None, None
+        repo, _, digest = entry.partition("@")
+        if not digest.startswith("sha256:"):
+            return repo or None, None
+        return repo or None, digest
+
+    def get_local_image_info(self, image_ref: str) -> Optional[Dict[str, Any]]:
+        """获取本地镜像的完整信息（来源识别 + 内容级 digest）。
+
+        返回结构：
+          {
+            "found": bool,
+            "image_id": "sha256:...",       # image config digest（内容寻址 id）
+            "repo_digests": [...],          # 原始 RepoDigests
+            "repo_tags": [...],             # 原始 RepoTags
+            "os": str, "architecture": str, "variant": str | None,
+            "origin": "pulled" | "proxied" | "local_built",
+            "origin_note": str,             # 来源说明（面向用户）
+            "digest": str | None,           # 可用于与远程比对的 repo digest
+            "digest_repo": str | None,      # 该 digest 对应的 repo 名
+          }
+        镜像不存在时返回 None。
+        """
         try:
             img = self.client.images.get(image_ref)
         except ImageNotFound:
             return None
-        for d in img.attrs.get("RepoDigests") or []:
-            if "@sha256:" in d:
-                return d.split("@", 1)[-1]
-        return None
+        except Exception as e:
+            logger.debug("获取本地镜像 %s 失败: %s", image_ref, e)
+            return None
+
+        attrs = img.attrs or {}
+        repo_digests = [d for d in (attrs.get("RepoDigests") or []) if d]
+        repo_tags = [t for t in (attrs.get("RepoTags") or []) if t]
+
+        # 期望的源仓库（用于判断 RepoDigests 是否指向本仓库）
+        try:
+            registry, repository, _tag = parse_image_reference(image_ref)
+        except Exception:
+            registry, repository = "", ""
+
+        # 源仓库的候选写法（docker.io 的 library/ 前缀在不同来源里写法不一）
+        def _repo_variants(reg: str, repo: str) -> List[str]:
+            out = []
+            if reg and repo:
+                out.append(f"{reg}/{repo}")
+                if reg in ("registry-1.docker.io", "docker.io", "index.docker.io"):
+                    out.append(repo)
+                    if repo.startswith("library/"):
+                        out.append(repo[len("library/") :])
+            out.append(repo)
+            return [x for x in out if x]
+
+        expected = _repo_variants(registry, repository)
+        expected_set = {x.lower() for x in expected}
+
+        digest: Optional[str] = None
+        digest_repo: Optional[str] = None
+        proxied_repo: Optional[str] = None
+
+        for entry in repo_digests:
+            repo_part, dg = self._split_repo_digest(entry)
+            if not dg:
+                continue
+            if repo_part and repo_part.lower() in expected_set:
+                digest = dg
+                digest_repo = repo_part
+                break
+            # 记录一个「指向其它 host」的 digest（典型：经本应用代理拉取）
+            if proxied_repo is None and repo_part:
+                proxied_repo = repo_part
+
+        if digest:
+            origin = "pulled"
+            origin_note = "正常拉取的镜像（RepoDigests 指向源仓库）"
+        elif proxied_repo:
+            origin = "proxied"
+            origin_note = f"经镜像站/代理拉取的镜像（RepoDigests 指向 {proxied_repo}）"
+        else:
+            origin = "local_built"
+            origin_note = "本地构建或导入的镜像（无 RepoDigests，无上游 digest 可比对）"
+
+        return {
+            "found": True,
+            "image_id": img.id or attrs.get("Id") or "",
+            "repo_digests": repo_digests,
+            "repo_tags": repo_tags,
+            "os": attrs.get("Os") or "",
+            "architecture": attrs.get("Architecture") or "",
+            "variant": attrs.get("Variant") or None,
+            "origin": origin,
+            "origin_note": origin_note,
+            "digest": digest,
+            "digest_repo": digest_repo,
+        }
 
     # ------------------------------------------------------------------ #
     def pull_image(

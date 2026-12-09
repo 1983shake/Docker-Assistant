@@ -235,8 +235,29 @@ def _fetch_auth(session, scheme, registry, repository, username, password) -> Op
 
 
 def get_remote_digest(image_ref, mirror=None, username=None, password=None, timeout=20) -> Optional[str]:
+    digest, _err = get_remote_digest_detailed(
+        image_ref, mirror=mirror, username=username, password=password, timeout=timeout
+    )
+    return digest
+
+
+def get_remote_digest_detailed(
+    image_ref, mirror=None, username=None, password=None, timeout=20
+) -> Tuple[Optional[str], Optional[str]]:
+    """查询远程 digest，并区分失败原因。
+
+    返回 (digest, error_kind)：
+      digest     成功时的 digest，失败为 None
+      error_kind None      —— 成功
+                 "not_found" —— registry 可达，但该标签不存在（404）
+                 "unreachable" —— 网络异常 / registry 不可达 / 5xx
+                 "auth"      —— 鉴权失败（401/403）
+    """
     target = f"{normalize_mirror(mirror)}/{image_ref}" if mirror else image_ref
     registry, repository, tag = parse_image_reference(target)
+
+    saw_not_found = False
+    saw_auth = False
 
     for scheme in ("https", "http"):
         try:
@@ -252,34 +273,302 @@ def get_remote_digest(image_ref, mirror=None, username=None, password=None, time
             if r.status_code == 200:
                 digest = r.headers.get("Docker-Content-Digest")
                 if digest:
-                    return digest
+                    return digest, None
                 if r.content:
-                    return "sha256:" + hashlib.sha256(r.content).hexdigest()
-            if r.status_code in (400, 401, 403, 404):
+                    return "sha256:" + hashlib.sha256(r.content).hexdigest(), None
+            if r.status_code == 404:
+                # registry 明确回答「该标签不存在」——这是确定结论，不是故障
+                saw_not_found = True
+                continue
+            if r.status_code in (401, 403):
+                saw_auth = True
+                continue
+            if r.status_code == 400:
+                saw_not_found = True
                 continue
         except requests.RequestException as e:
             logger.debug("请求 %s 失败 (%s): %s", target, scheme, e)
             continue
+
+    if saw_not_found:
+        return None, "not_found"
+    if saw_auth:
+        return None, "auth"
+    return None, "unreachable"
+
+
+# ============================================================
+#  远程 manifest 查询（内容级比对用）
+# ============================================================
+
+# manifest list / OCI index 的 mediaType
+MANIFEST_LIST_TYPES = {
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.index.v1+json",
+}
+
+
+def _pick_platform_manifest(
+    manifests: List[Dict[str, Any]],
+    os_type: Optional[str] = None,
+    arch: Optional[str] = None,
+    variant: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """从 manifest list 中挑选与本地平台匹配的子 manifest。
+
+    匹配优先级：完整匹配(os+arch+variant) → os+arch → 仅 arch →
+    唯一候选。找不到返回 None（由调用方决定是否降级）。
+    """
+    if not manifests:
+        return None
+
+    def _plat(m: Dict[str, Any]) -> Dict[str, Any]:
+        p = m.get("platform") or {}
+        return {
+            "os": (p.get("os") or "").lower(),
+            "architecture": (p.get("architecture") or "").lower(),
+            "variant": (p.get("variant") or "").lower(),
+        }
+
+    want_os = (os_type or "").lower()
+    want_arch = (arch or "").lower()
+    want_variant = (variant or "").lower()
+
+    # 1) 完整匹配
+    for m in manifests:
+        p = _plat(m)
+        if want_os and p["os"] != want_os:
+            continue
+        if want_arch and p["architecture"] != want_arch:
+            continue
+        if want_variant and p["variant"] and p["variant"] != want_variant:
+            continue
+        if want_os and not p["os"]:
+            continue
+        return m
+
+    # 2) 仅 arch 匹配（平台信息缺失的条目也算候选）
+    if want_arch:
+        for m in manifests:
+            p = _plat(m)
+            if p["architecture"] == want_arch:
+                return m
+
+    # 3) 只有一个候选时直接采用
+    if len(manifests) == 1:
+        return manifests[0]
     return None
 
 
+def get_remote_manifest_info(
+    image_ref,
+    mirror=None,
+    username=None,
+    password=None,
+    timeout=20,
+    os_type: Optional[str] = None,
+    arch: Optional[str] = None,
+    variant: Optional[str] = None,
+    resolve_config: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """查询远程 manifest，返回内容级比对所需信息。
+
+    返回结构：
+      {
+        "digest": "sha256:...",        # manifest（或 manifest list）的 digest
+        "is_list": bool,                # 是否为多架构 manifest list
+        "platform": str | None,         # 实际选中的平台描述
+        "media_type": str | None,
+        "config_digest": str | None,    # 匹配平台的 image config digest
+        "config_resolved": bool,        # config_digest 是否已真正取到
+      }
+    任何环节失败均返回 None（调用方按「远程不可达」处理）。
+
+    resolve_config=False 时，多架构镜像只解析 manifest list、定位到平台子
+    manifest 的 digest，**不**额外请求子 manifest —— config digest 只在
+    需要做内容级比对时才取（懒加载），避免每次检测都多打一次请求。
+    """
+    target = f"{normalize_mirror(mirror)}/{image_ref}" if mirror else image_ref
+    registry, repository, tag = parse_image_reference(target)
+
+    for scheme in ("https", "http"):
+        try:
+            session = _get_session()
+            headers = {"Accept": ACCEPT_HEADERS}
+            auth = _fetch_auth(session, scheme, registry, repository, username, password)
+            if auth:
+                headers["Authorization"] = auth
+
+            url = f"{scheme}://{registry}/v2/{repository}/manifests/{tag}"
+            r = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+            if r.status_code != 200:
+                continue
+
+            digest = r.headers.get("Docker-Content-Digest")
+            try:
+                body = r.json()
+            except Exception:
+                body = None
+            if not isinstance(body, dict):
+                if digest:
+                    return {
+                        "digest": digest,
+                        "is_list": False,
+                        "platform": None,
+                        "media_type": r.headers.get("Content-Type"),
+                        "config_digest": None,
+                        "config_resolved": False,
+                    }
+                continue
+
+            if not digest:
+                digest = "sha256:" + hashlib.sha256(r.content).hexdigest()
+
+            media_type = body.get("mediaType") or r.headers.get("Content-Type")
+            sub_manifests = body.get("manifests")
+
+            # ---- 单架构 manifest：config digest 直接在 body 里 ----
+            if media_type not in MANIFEST_LIST_TYPES and not isinstance(sub_manifests, list):
+                cfg = body.get("config") or {}
+                cfg_digest = cfg.get("digest")
+                return {
+                    "digest": digest,
+                    "is_list": False,
+                    "platform": None,
+                    "media_type": media_type,
+                    "config_digest": cfg_digest,
+                    "config_resolved": bool(cfg_digest),
+                }
+
+            # ---- 多架构 manifest list：按平台挑子 manifest ----
+            picked = _pick_platform_manifest(sub_manifests or [], os_type, arch, variant)
+            if picked is None:
+                # 无法确定平台子 manifest：只返回 list digest，内容级比对不可用
+                return {
+                    "digest": digest,
+                    "is_list": True,
+                    "platform": None,
+                    "media_type": media_type,
+                    "config_digest": None,
+                    "config_resolved": False,
+                }
+
+            sub_digest = picked.get("digest")
+            plat = picked.get("platform") or {}
+            platform_desc = "/".join(
+                x for x in (plat.get("os"), plat.get("architecture"), plat.get("variant")) if x
+            )
+            base_info = {
+                "digest": digest,
+                "is_list": True,
+                "platform": platform_desc or None,
+                "media_type": media_type,
+                "config_digest": None,
+                "config_resolved": False,
+            }
+            if not sub_digest or not resolve_config:
+                return base_info
+
+            sub_url = f"{scheme}://{registry}/v2/{repository}/manifests/{sub_digest}"
+            sub = session.get(sub_url, headers=headers, timeout=timeout, allow_redirects=True)
+            if sub.status_code != 200:
+                return base_info
+            try:
+                sub_body = sub.json()
+            except Exception:
+                return base_info
+            if not isinstance(sub_body, dict):
+                return base_info
+            cfg_digest = (sub_body.get("config") or {}).get("digest")
+            base_info["config_digest"] = cfg_digest
+            base_info["config_resolved"] = bool(cfg_digest)
+            return base_info
+        except requests.RequestException as e:
+            logger.debug("请求 manifest %s 失败 (%s): %s", target, scheme, e)
+            continue
+    return None
+
+
+def get_remote_manifest_infos_multi(
+    image_ref: str,
+    mirrors: List[str],
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+    use_direct: bool = True,
+    os_type: Optional[str] = None,
+    arch: Optional[str] = None,
+    variant: Optional[str] = None,
+    resolve_config: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """依次尝试所有镜像源，再直连。返回 (manifest_info, source)。"""
+    for m in mirrors or []:
+        m = (m or "").strip()
+        if not m:
+            continue
+        key = normalize_mirror(m)
+        info = get_remote_manifest_info(
+            image_ref,
+            mirror=m,
+            username=username,
+            password=password,
+            os_type=os_type,
+            arch=arch,
+            variant=variant,
+            resolve_config=resolve_config,
+        )
+        if info:
+            return info, key
+
+    if use_direct:
+        key = parse_image_reference(image_ref)[0]
+        info = get_remote_manifest_info(
+            image_ref,
+            username=username,
+            password=password,
+            os_type=os_type,
+            arch=arch,
+            variant=variant,
+            resolve_config=resolve_config,
+        )
+        if info:
+            return info, key
+
+    return None, None
+
+
 def _probe_source(key, image_ref, mirror, username, password) -> Optional[str]:
+    digest, _err = _probe_source_detailed(key, image_ref, mirror, username, password)
+    return digest
+
+
+def _probe_source_detailed(key, image_ref, mirror, username, password) -> Tuple[Optional[str], Optional[str]]:
+    """探测单个镜像源，返回 (digest, error_kind)。
+
+    error_kind 语义同 get_remote_digest_detailed；404（标签不存在）是确定结论，
+    **不计入熔断失败**——镜像源本身是健康的，只是没有这个标签。
+    """
     if not breaker.allow(key):
         logger.warning("[跳过] 镜像源 [%s] 熔断中（剩余 %d 秒）", key, breaker.remaining(key))
-        return None
+        return None, "unreachable"
     state = breaker.state(key)
     if state == "half-open":
         logger.info("[熔断] 镜像源 [%s] 冷却结束，半开探测：%s", key, image_ref)
     else:
         logger.info("[检测] 镜像源 [%s] 查询 %s", key, image_ref)
 
-    digest = get_remote_digest(image_ref, mirror=mirror, username=username, password=password)
+    digest, err = get_remote_digest_detailed(
+        image_ref, mirror=mirror, username=username, password=password
+    )
     if digest:
         breaker.record_success(key)
         logger.info("[成功] 镜像源 [%s] 返回 digest %s（%s）", key, digest, image_ref)
+    elif err == "not_found":
+        # 标签不存在是确定答案，不是镜像源故障 —— 记成功，避免误熔断健康节点
+        breaker.record_success(key)
+        logger.info("[检测] 镜像源 [%s] 返回 404：标签不存在（%s）", key, image_ref)
     else:
         breaker.record_failure(key)
-    return digest
+    return digest, err
 
 
 def get_remote_digests_multi(
@@ -290,19 +579,52 @@ def get_remote_digests_multi(
     use_direct: bool = True,
 ) -> Tuple[Optional[str], Optional[str]]:
     """依次尝试所有镜像源，再直连。返回 (digest, source)。"""
+    digest, _source, _err = get_remote_digests_multi_detailed(
+        image_ref, mirrors, username, password, use_direct
+    )
+    return digest, _source
+
+
+def get_remote_digests_multi_detailed(
+    image_ref: str,
+    mirrors: List[str],
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+    use_direct: bool = True,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """依次尝试所有镜像源，再直连。返回 (digest, source, error_kind)。
+
+    error_kind：全部源均未命中时的失败原因（not_found / auth / unreachable）。
+    任一源返回 404 时记为 not_found（registry 可达、标签确实不存在）。
+    """
+    saw_not_found = False
+    saw_auth = False
+
     for m in mirrors or []:
         m = (m or "").strip()
         if not m:
             continue
         key = normalize_mirror(m)
-        d = _probe_source(key, image_ref, m, username, password)
+        d, err = _probe_source_detailed(key, image_ref, m, username, password)
         if d:
-            return d, key
+            return d, key, None
+        if err == "not_found":
+            saw_not_found = True
+        elif err == "auth":
+            saw_auth = True
 
     if use_direct:
         key = parse_image_reference(image_ref)[0]
-        d = _probe_source(key, image_ref, None, username, password)
+        d, err = _probe_source_detailed(key, image_ref, None, username, password)
         if d:
-            return d, key
+            return d, key, None
+        if err == "not_found":
+            saw_not_found = True
+        elif err == "auth":
+            saw_auth = True
 
-    return None, None
+    if saw_not_found:
+        return None, None, "not_found"
+    if saw_auth:
+        return None, None, "auth"
+    return None, None, "unreachable"

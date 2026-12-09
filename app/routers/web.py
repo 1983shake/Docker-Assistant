@@ -17,7 +17,7 @@ from app import APP_INFO, get_app_config_dict, get_changelog
 from app.config import CONFIG_PATH, AppConfig, config, reload_config, save_config
 from app.core import log_handler
 from app.db import HealthCheckLog, ProxyNode, engine
-from app.docker_service import docker_service
+from app.docker_service import DockerUnavailableError, docker_service
 from app import proxy_manager, updater_service
 from app import traffic as traffic_logger
 
@@ -520,7 +520,17 @@ async def api_clear_logs():
 @router.get("/api/updater/containers")
 async def api_containers():
     loop = asyncio.get_running_loop()
-    containers = await loop.run_in_executor(None, docker_service.list_containers)
+    try:
+        containers = await asyncio.wait_for(
+            loop.run_in_executor(None, docker_service.list_containers), timeout=8
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "读取容器列表超时（8 秒），请检查 Docker daemon 是否响应"},
+        )
+    except DockerUnavailableError as e:
+        return JSONResponse(status_code=503, content={"detail": str(e)})
 
     policies = config.updater.containers or {}
     for c in containers:
