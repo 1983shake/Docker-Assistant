@@ -333,10 +333,19 @@ x-vars:
             fi
 
             VERSION="${INIT_DOCKER_TAG}"
+
+            # 构建优化：启用 BuildKit + 并行构建 + 进度可视化
+            export DOCKER_BUILDKIT=1
+            export COMPOSE_DOCKER_CLI_BUILD=1
+            
+            echo "===> 开始构建 (BuildKit 已启用)"
             docker build \
               --build-arg "APP_VERSION=${INIT_VERSION}" \
               --build-arg "APP_DOCKER_TAG=${INIT_DOCKER_TAG}" \
+              --progress=plain \
               -t "${IMAGE_BASE}:${VERSION}" -t "${IMAGE_BASE}:latest" .
+
+            echo "===> 开始推送镜像"
             docker push "${IMAGE_BASE}:${VERSION}"
             docker push "${IMAGE_BASE}:latest"
-            echo "==> 镜像推送完成: ${IMAGE_BASE}:${VERSION}"
+            echo "===> 镜像推送完成：${IMAGE_BASE}:${VERSION}"
