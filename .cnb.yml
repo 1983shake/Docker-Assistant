@@ -122,12 +122,26 @@ x-vars:
 
             TAG_NAME="${CNB_TAG:-$CNB_BRANCH}"
             PROJECT_NAME="${GITHUB_REPO##*/}"
-            VERSION="${TAG_NAME#release-v}"
+
+            # 版本唯一来源 app/__init__.py；纯 shell 解析（Runner 不保证有 python）
+            read_init_field() {
+              grep "^${1}[[:space:]]*=" app/__init__.py \
+                | head -n 1 \
+                | sed 's/^[^=]*=[[:space:]]*//' \
+                | tr -d "\"'" \
+                | tr -d '[:space:]'
+            }
+            VERSION="$(read_init_field __version__)"
+            GIT_VERSION="${TAG_NAME#release-v}"
+            if [ -z "${VERSION}" ] || [ "${VERSION}" != "${GIT_VERSION}" ]; then
+              echo "❌ 版本不一致：git tag ${GIT_VERSION} != init.py ${VERSION}"
+              exit 1
+            fi
             NEW_TITLE="${PROJECT_NAME}_V${VERSION}"
 
             echo "==> TAG:      ${TAG_NAME}"
             echo "==> 项目名:   ${PROJECT_NAME}"
-            echo "==> 版本号:   ${VERSION}"
+            echo "==> 版本号:   ${VERSION}（来源 init.py）"
             echo "==> 目标标题: ${NEW_TITLE}"
 
             JSON_TOOL=""
@@ -264,20 +278,15 @@ x-vars:
 
         # -----------------------------------------------------------------
         # 步骤 4：构建并推送 Docker 镜像
-        #
-        # 版本唯一来源：app/__init__.py（__version__ / __docker_tag__ /
-        # __release_status__）。镜像 tag 一律由该文件派生，git tag
-        # （release-vX.Y.Z）仅作一致性校验，不作为版本来源。
+        # 版本唯一来源：app/__init__.py；git tag 仅作一致性校验。
         # -----------------------------------------------------------------
         - name: docker build and push
           script: |
             set -e
             TAG_NAME="${CNB_TAG:-$CNB_BRANCH}"
             IMAGE_BASE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
-            GIT_VERSION="${TAG_NAME#release-v}"
 
-            # 从 init.py 派生版本标识（唯一来源）
-            # 纯 shell 实现：CNB Runner（docker）不保证预装 python/python3
+            # 纯 shell 解析：CNB Runner 不保证预装 python/python3
             read_init_field() {
               grep "^${1}[[:space:]]*=" app/__init__.py \
                 | head -n 1 \
@@ -296,6 +305,7 @@ x-vars:
               exit 1
             fi
 
+            GIT_VERSION="${TAG_NAME#release-v}"
             echo "==> init.py 版本: ${INIT_VERSION}（状态=${INIT_STATUS} 序号=${INIT_SEQ}）"
             echo "==> 镜像 tag:     ${INIT_DOCKER_TAG}"
             echo "==> git tag 版本: ${GIT_VERSION}"

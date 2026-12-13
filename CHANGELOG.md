@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 工程：新增 `tests/test_repodigest_loss.py`（20 项）与 `tests/test_repodigest_visible.py`（19 项），`tests/test_update_check_e2e.py` 增加 2 个端到端用例（存量无 digest 内容一致→解除死锁；真本地构建内容不同→保护未削弱），全套回归通过
 - 实证：NAS 上 `wushuo894/ani-rss:latest` 于 2026-12-13 18:07 更新后 `RepoDigests` 变空、被判本地镜像，为本次修复的直接触发案例
 - 修复（构建）：CNB release 流水线在 `docker build and push` 阶段用 `python3`/`python` 解析 `app/__init__.py` 的四个版本字段，但 CNB docker Runner 未预装 Python，报 `python: command not found`（退出码 127）导致发布失败。现改为纯 shell（`grep` + `sed` + `tr`）提取版本字段，并对四个字段加非空校验（缺失即显式报错退出），彻底移除对 Python 的强依赖；同步验证镜像 tag 仍严格派生自 `init.py`，程序版本不变
+- 改进（版本治理）：CI/构建基础设施文件不再持有程序版本号 —— `.cnb.yml` 的 release 标题版本、镜像 tag 版本，以及 `.github/workflows/sync-cnb.yml` 的 release 标题版本，统一改为运行时从 `app/__init__.py` 派生（纯 shell）；git tag（`release-v*`）降级为仅作一致性校验，不再是版本来源。`Dockerfile` 的版本已通过 `APP_VERSION`/`APP_DOCKER_TAG` 构建参数注入，`requirements.txt` 仅含依赖版本约束，二者无程序版本硬编码，保持不变。四类文件全量扫描无 `x.y.z` 程序版本残留；交付校验 29 项、全套回归通过
 
 ## [1.3.7] - 2026-12-09
 
