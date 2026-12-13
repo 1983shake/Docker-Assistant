@@ -277,12 +277,24 @@ x-vars:
             GIT_VERSION="${TAG_NAME#release-v}"
 
             # 从 init.py 派生版本标识（唯一来源）
-            PY=python3
-            command -v python3 >/dev/null 2>&1 || PY=python
-            INIT_VERSION="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__version__\s*=\s*[\"\']([^\"\']+)', t, re.M).group(1))")"
-            INIT_DOCKER_TAG="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__docker_tag__\s*=\s*[\"\']([^\"\']+)', t, re.M).group(1))")"
-            INIT_STATUS="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__release_status__\s*=\s*[\"\']([^\"\']+)', t, re.M).group(1))")"
-            INIT_SEQ="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__test_sequence__\s*=\s*(\d+)', t, re.M).group(1))")"
+            # 纯 shell 实现：CNB Runner（docker）不保证预装 python/python3
+            read_init_field() {
+              grep "^${1}[[:space:]]*=" app/__init__.py \
+                | head -n 1 \
+                | sed 's/^[^=]*=[[:space:]]*//' \
+                | tr -d "\"'" \
+                | tr -d '[:space:]'
+            }
+            INIT_VERSION="$(read_init_field __version__)"
+            INIT_DOCKER_TAG="$(read_init_field __docker_tag__)"
+            INIT_STATUS="$(read_init_field __release_status__)"
+            INIT_SEQ="$(read_init_field __test_sequence__)"
+
+            if [ -z "${INIT_VERSION}" ] || [ -z "${INIT_DOCKER_TAG}" ] \
+               || [ -z "${INIT_STATUS}" ] || [ -z "${INIT_SEQ}" ]; then
+              echo "❌ 无法从 app/__init__.py 读取版本字段（文件缺失或格式异常）"
+              exit 1
+            fi
 
             echo "==> init.py 版本: ${INIT_VERSION}（状态=${INIT_STATUS} 序号=${INIT_SEQ}）"
             echo "==> 镜像 tag:     ${INIT_DOCKER_TAG}"
