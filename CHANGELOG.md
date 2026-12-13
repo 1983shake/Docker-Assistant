@@ -20,6 +20,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > 后续改动累积于此；正式发版时整段转为正式版本记录。
 
+## [1.3.8] - 2026-12-13
+
+转正式版 · 镜像 RepoDigest 丢失与可见性修复集成
+
+本版集成两项相关修复：
+
+- 修复：通过代理拉取镜像更新后，镜像的 RepoDigests 被清空并被误判为「本地镜像」，导致该容器永久停止检测更新、后续更新被 409 拒绝（死锁）。根因是旧版拉取收尾会删除代理前缀 tag，而 daemon 在 pull 时把 RepoDigest 绑定在代理 repository 上，删除该 tag 会连带清空全部 RepoDigests；`img.tag()` 只加 RepoTags、不会重建 RepoDigest。现改为保留代理前缀 tag 以保住 RepoDigest，来源判定据此归为 `proxied` 并走内容级比对
+- 修复：代理拉取镜像的 RepoDigests 虽已保住，但 `get_local_image_info()` 只把「指向源仓库」的 RepoDigest 当作可比对 digest —— 代理拉取的 RepoDigest（如 `127.0.0.1:8000/repo@sha256:xxx`）因 repo 名不匹配被丢弃，返回的 `digest=None`，容器列表显示「本地: -」，仍难以判断是否更新。现将代理 digest 作为 fallback 采纳为可比对 digest（本代理为纯透传 mirror，manifest digest 与上游逐字节一致），本地 RepoDigest 值正常显示、可直接用于更新判断
+- 修复：存量已损坏镜像（RepoDigests 已空、被判为 local_built）增加内容比对兜底 —— 若本地 image config digest 与远程 manifest 的 config.digest 一致，即证实内容来自上游，判为「已是最新」并按内容复核，不再落入本地镜像死锁；内容不一致时仍保持本地构建保护（不削弱防护）
+- 修复：更新后版本校验不再谎报成功 —— 当校验结果 `check_state` 为 `local_only` / `unknown_local` 时，`verified` 置为 False 并提示「无法确认版本一致性」，避免掩盖 RepoDigest 丢失问题
+- 改进：来源判定仍严格以 RepoDigest 指向的 repo 为准 —— 采纳代理 digest 不改变 `proxied` 归属、不冒充 `pulled`；本地构建镜像（无 RepoDigest）仍判 `local_built`，本地构建保护未削弱
+- 改进：容器列表「当前镜像」的辅助信息简化为仅显示本地 RepoDigest 值，移除混入的来源说明与「按镜像内容比对」判定依据
+- 工程：新增 `tests/test_repodigest_loss.py`（20 项）与 `tests/test_repodigest_visible.py`（19 项），`tests/test_update_check_e2e.py` 增加 2 个端到端用例（存量无 digest 内容一致→解除死锁；真本地构建内容不同→保护未削弱），全套回归通过
+- 实证：NAS 上 `wushuo894/ani-rss:latest` 于 2026-12-13 18:07 更新后 `RepoDigests` 变空、被判本地镜像，为本次修复的直接触发案例
 
 ## [1.3.7] - 2026-12-09
 

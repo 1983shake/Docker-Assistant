@@ -5,6 +5,13 @@
 ARG BASE_IMAGE=docker.m.daocloud.io/library/python:3.12.10-slim
 FROM ${BASE_IMAGE}
 
+# ============================================================
+# 版本标识：唯一来源 app/__init__.py 的 __docker_tag__ / __version__
+# 由 CI（.cnb.yml）解析后以构建参数注入，禁止在镜像里硬编码版本号。
+# ============================================================
+ARG APP_VERSION=unknown
+ARG APP_DOCKER_TAG=unknown
+
 WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -15,7 +22,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DEFAULT_TIMEOUT=15 \
     PIP_RETRIES=1 \
     ALIYUN_PIP_INDEX=https://mirrors.aliyun.com/pypi/simple/ \
-    ALIYUN_PIP_HOST=mirrors.aliyun.com
+    ALIYUN_PIP_HOST=mirrors.aliyun.com \
+    APP_VERSION=${APP_VERSION} \
+    APP_DOCKER_TAG=${APP_DOCKER_TAG}
 
 # ============================================================
 # 第一步：apt 安装基础工具

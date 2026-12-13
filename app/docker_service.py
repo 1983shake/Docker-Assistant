@@ -206,6 +206,7 @@ class DockerService:
         digest: Optional[str] = None
         digest_repo: Optional[str] = None
         proxied_repo: Optional[str] = None
+        proxied_digest: Optional[str] = None
 
         for entry in repo_digests:
             repo_part, dg = self._split_repo_digest(entry)
@@ -218,8 +219,22 @@ class DockerService:
             # 记录一个「指向其它 host」的 digest（典型：经本应用代理拉取）
             if proxied_repo is None and repo_part:
                 proxied_repo = repo_part
+                proxied_digest = dg
 
-        if digest:
+        # V1.3.8 修复：代理拉取镜像的 RepoDigests 指向代理地址（如
+        # 127.0.0.1:8000/repo@sha256:xxx），旧逻辑因 repo 名不与源仓库匹配
+        # 而把 digest 置空 —— 镜像物理上有 RepoDigest，程序却当作「无 digest」，
+        # 只能退回内容级比对，用户看到「本地: -」且难以判断更新。
+        # 本代理是纯透传 registry mirror，manifest digest 与上游逐字节一致，
+        # 故代理 digest 同样可与远程 digest 直接比对。这里将其作为 fallback
+        # 采纳为可比对 digest；来源仍判 proxied（见下），不冒充 pulled。
+        if not digest and proxied_digest:
+            digest = proxied_digest
+            digest_repo = proxied_repo
+
+        # 来源判定始终以 RepoDigest 指向的 repo 为准，不因采纳代理 digest
+        # 而误判为 pulled（digest_repo 若指向源仓库才是 pulled）。
+        if digest_repo and digest_repo.lower() in expected_set:
             origin = "pulled"
             origin_note = "正常拉取的镜像（RepoDigests 指向源仓库）"
         elif proxied_repo:
@@ -483,7 +498,18 @@ class DockerService:
                             pass
 
                     # ========================================================
-                    #  清理代理前缀 tag（v1.1.1 引入）
+                    #  代理前缀 tag 处理（V1.3.8 修复 RepoDigest 丢失）
+                    # --------------------------------------------------------
+                    #  历史行为：拉取后打上原始 tag，随即删除代理前缀 tag。
+                    #  缺陷：RepoDigest 由 daemon 在 pull 时绑定在代理
+                    #  repository 上（127.0.0.1:8000/repo@sha256:xxx）。删除
+                    #  代理前缀 tag 会连带清空该镜像的全部 RepoDigests，而
+                    #  img.tag() 只添加 RepoTags、不会重建 RepoDigest。结果
+                    #  镜像变成「无 digest 的本地镜像」，被来源判定误判为
+                    #  local_built，进而停止检测更新、拒绝后续更新（死锁）。
+                    #  修复：保留代理前缀 tag 以保住 RepoDigest（指向代理），
+                    #  来源判定据此归为 proxied，走内容级比对。镜像管理页的
+                    #  「清理代理前缀标签」功能仍可供用户主动整理 tag。
                     # ========================================================
                     if src != image_ref:
                         try:
@@ -500,11 +526,17 @@ class DockerService:
                                 logger.error("添加原始标签 %s 失败: %s", image_ref, e)
                                 raise
 
-                            try:
-                                self.client.images.remove(image=src, force=False, noprune=False)
-                                logger.info("已移除代理前缀标签 %s（保留原始标签 %s）", src, image_ref)
-                            except Exception as e:
-                                logger.warning("移除代理前缀标签 %s 失败: %s（镜像本体保留）", src, e)
+                            # 保留代理前缀 tag：其 RepoDigest 是更新后继续
+                            # 识别来源、做内容级比对的唯一凭据，不可删除。
+                            kept_digests = [
+                                d for d in (img.attrs.get("RepoDigests") or []) if d
+                            ] if hasattr(img, "attrs") else []
+                            logger.info(
+                                "保留代理前缀标签 %s（同时保留原始标签 %s，RepoDigest %d 条用于后续比对）",
+                                src,
+                                image_ref,
+                                len(kept_digests),
+                            )
 
                     return image_ref, label
 

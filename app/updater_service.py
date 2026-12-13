@@ -345,6 +345,28 @@ STATUS_UNKNOWN_REMOTE = "unknown_remote"
 STATUS_UNKNOWN_LOCAL = "unknown_local"
 
 
+def is_upstream_image_by_content(
+    local_info: Optional[Dict[str, Any]],
+    remote_config_digest: Optional[str],
+) -> bool:
+    """判断「无可用 RepoDigest 的镜像」是否其实来自上游。
+
+    背景（V1.3.8 修复）：旧版在代理拉取后删除代理前缀 tag，连带清空
+    RepoDigests，使正常拉取的镜像被误判为 local_built。对于这类存量镜像，
+    若本地 image config digest 与远程 manifest 的 config.digest 一致，即可
+    证明内容来自上游 —— 不应再当作本地构建镜像而停止更新。
+
+    仅当双方摘要都非空且完全相等时返回 True；其余情况一律 False（保守，
+    保持本地构建保护）。
+    """
+    if not local_info or not remote_config_digest:
+        return False
+    local_id = local_info.get("image_id")
+    if not local_id:
+        return False
+    return str(local_id).strip().lower() == str(remote_config_digest).strip().lower()
+
+
 def _decide_update_state(
     local_info: Optional[Dict[str, Any]],
     local_digest: Optional[str],
@@ -379,7 +401,17 @@ def _decide_update_state(
     origin = local_info.get("origin") or "local_built"
 
     # ---- 本地构建 / 导入镜像：没有上游 provenance ----
+    #  内容兜底：旧版删除代理前缀 tag 时会清空 RepoDigests，使正常拉取的
+    #  镜像被误判为 local_built。若 image config digest 与上游一致，证明
+    #  内容来自上游，按「已是最新」处理，不再落入本地镜像死锁。
     if origin == "local_built":
+        if is_upstream_image_by_content(local_info, remote_config_digest):
+            return {
+                "status": STATUS_LATEST,
+                "update_available": False,
+                "note": "RepoDigest 已丢失，但镜像内容与上游一致（按内容复核）",
+                "method": "config_digest",
+            }
         return {
             "status": STATUS_LOCAL_ONLY,
             "update_available": False,
@@ -608,8 +640,8 @@ async def check_one(
             #   b) 远程 digest 缺失              → 补齐远程摘要
             #   c) 两者都有但不相等              → 需复核，排除「上游仅重建 manifest」
             #      （加 attestation / 重签导致 list digest 变化，而平台镜像内容未变）
-            # 注意 a) 与本地构建镜像互斥：local_built 已在判定函数里提前收敛，
-            # 不会再走到这里。
+            # a) 同时覆盖 local_built：旧版清空 RepoDigest 后的存量镜像需靠
+            # 内容比对证实来自上游（is_upstream_image_by_content），避免死锁。
             remote_config_digest = None
             need_content_check = (
                 local_digest is None
@@ -1109,6 +1141,18 @@ async def perform_update(container_name: str, cfg=None, allow_local_override: bo
             info["verified"] = False
             info["verify_error"] = verify_result.get("error")
             progress.finish(task_key, f"更新完成（校验失败：{verify_result.get('error')}）")
+        elif verify_result.get("check_state") in (STATUS_LOCAL_ONLY, STATUS_UNKNOWN_LOCAL):
+            # V1.3.8：更新后镜像若被判为本地镜像，说明 RepoDigest 可能
+            # 在拉取/重建过程中丢失。此时绝不能报「校验通过」——旧版正是
+            # 这样掩盖了 digest 丢失，用户误以为更新成功、实际已失去更新能力。
+            note = (
+                "更新后镜像缺少可比对 digest（可能被判为本地镜像），"
+                "无法确认与上游一致；请检查镜像来源"
+            )
+            logger.warning("[%s] 更新后校验：%s", container_name, note)
+            info["verified"] = False
+            info["verify_note"] = note
+            progress.finish(task_key, "更新完成（⚠️ 无法确认版本一致性）")
         elif verify_result.get("update_available"):
             logger.warning(
                 "[%s] 更新后校验：仍检测到新版本（本地=%s 远程=%s，上游可能刚发布）",

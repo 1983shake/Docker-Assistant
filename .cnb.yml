@@ -264,16 +264,57 @@ x-vars:
 
         # -----------------------------------------------------------------
         # 步骤 4：构建并推送 Docker 镜像
+        #
+        # 版本唯一来源：app/__init__.py（__version__ / __docker_tag__ /
+        # __release_status__）。镜像 tag 一律由该文件派生，git tag
+        # （release-vX.Y.Z）仅作一致性校验，不作为版本来源。
         # -----------------------------------------------------------------
         - name: docker build and push
           script: |
             set -e
             TAG_NAME="${CNB_TAG:-$CNB_BRANCH}"
             IMAGE_BASE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
-            VERSION="${TAG_NAME#release-v}"
-            echo "==> 构建版本: ${VERSION}"
+            GIT_VERSION="${TAG_NAME#release-v}"
 
-            docker build -t "${IMAGE_BASE}:${VERSION}" -t "${IMAGE_BASE}:latest" .
+            # 从 init.py 派生版本标识（唯一来源）
+            PY=python3
+            command -v python3 >/dev/null 2>&1 || PY=python
+            INIT_VERSION="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__version__\s*=\s*[\"\']([^\"\']+)', t, re.M).group(1))")"
+            INIT_DOCKER_TAG="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__docker_tag__\s*=\s*[\"\']([^\"\']+)', t, re.M).group(1))")"
+            INIT_STATUS="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__release_status__\s*=\s*[\"\']([^\"\']+)', t, re.M).group(1))")"
+            INIT_SEQ="$($PY -c "import re,pathlib; t=pathlib.Path('app/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__test_sequence__\s*=\s*(\d+)', t, re.M).group(1))")"
+
+            echo "==> init.py 版本: ${INIT_VERSION}（状态=${INIT_STATUS} 序号=${INIT_SEQ}）"
+            echo "==> 镜像 tag:     ${INIT_DOCKER_TAG}"
+            echo "==> git tag 版本: ${GIT_VERSION}"
+
+            # 一致性校验：init.py 与 git tag 必须一致
+            if [ "${GIT_VERSION}" != "${INIT_VERSION}" ]; then
+              echo "❌ 版本不一致：git tag ${GIT_VERSION} != init.py ${INIT_VERSION}"
+              exit 1
+            fi
+            if [ "${INIT_DOCKER_TAG}" != "${INIT_VERSION}" ]; then
+              echo "❌ docker_tag 与 __version__ 不一致：${INIT_DOCKER_TAG} != ${INIT_VERSION}"
+              exit 1
+            fi
+            # 正式版不得残留测试标识
+            if [ "${INIT_STATUS}" = "formal" ]; then
+              if [ "${INIT_SEQ}" != "0" ]; then
+                echo "❌ 正式版 test_sequence 必须为 0，当前 ${INIT_SEQ}"
+                exit 1
+              fi
+              case "${INIT_DOCKER_TAG}" in
+                *-test.*|*-T[0-9])
+                  echo "❌ 正式版 docker_tag 含测试标识：${INIT_DOCKER_TAG}"
+                  exit 1 ;;
+              esac
+            fi
+
+            VERSION="${INIT_DOCKER_TAG}"
+            docker build \
+              --build-arg "APP_VERSION=${INIT_VERSION}" \
+              --build-arg "APP_DOCKER_TAG=${INIT_DOCKER_TAG}" \
+              -t "${IMAGE_BASE}:${VERSION}" -t "${IMAGE_BASE}:latest" .
             docker push "${IMAGE_BASE}:${VERSION}"
             docker push "${IMAGE_BASE}:latest"
             echo "==> 镜像推送完成: ${IMAGE_BASE}:${VERSION}"

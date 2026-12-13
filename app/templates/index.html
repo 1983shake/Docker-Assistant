@@ -2965,13 +2965,11 @@
                 }
                 const slotBadge = (chk.slot != null) ? `<span class="text-xs text-gray-400 ml-1" title="上次检测使用的并发槽位">· C${chk.slot}</span>` : "";
 
-                const localMeta = (() => {
-                    const bits = [];
-                    bits.push("本地: " + shortDigest(chk.local_digest));
-                    if (chk.origin_note) bits.push(chk.origin_note);
-                    if (chk.check_method === "config_digest") bits.push("按镜像内容比对");
-                    return bits.join(" · ");
-                })();
+                // V1.3.8：当前镜像的辅助信息仅显示本地 RepoDigest 值，
+                // 不再混显来源说明与判定依据。
+                const localMeta = chk.local_digest
+                    ? "本地 RepoDigest: " + shortDigest(chk.local_digest)
+                    : "本地 RepoDigest: —";
 
                 return `
                     <tr>
