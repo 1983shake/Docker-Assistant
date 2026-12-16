@@ -150,10 +150,10 @@ async def lifespan(app: FastAPI):
 
     logger.info("=" * 60)
     logger.info(
-        "  %s  %s  v%s",
+        "  %s  %s  %s",
         APP_INFO["name"],
         APP_INFO["tagline"],
-        APP_INFO["version"],
+        APP_INFO["display_version"],
     )
     logger.info("=" * 60)
 

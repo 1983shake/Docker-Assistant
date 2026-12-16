@@ -321,12 +321,15 @@ def _save_state() -> None:
 #  更新状态判定（分级）
 # ============================================================
 #  说明：
-#    「本地镜像缺少 RepoDigest」不是一个笼统的「状态未知」，而是三类不同情形：
-#      1. local_only —— 本地构建 / docker load 导入，压根没有上游 provenance；
-#                      与远端无可比对象，属于「不适用」，不是「未知」。
-#      2. proxied   —— 经镜像站/代理拉取，RepoDigests 记录的是代理地址；
-#                      代理通常原样透传上游 manifest，故 digest 仍可比。
-#      3. content_mismatch —— 内容级比对（config digest）发现本地与远端确实不同。
+#    「本地镜像缺少 RepoDigest」不是一个笼统的「状态未知」，而是四类不同情形：
+#      1. local_only       —— 本地构建 / docker load 导入，压根没有上游 provenance；
+#                            与远端无可比对象，属于「不适用」，不是「未知」。
+#      2. proxied          —— 经镜像站/代理拉取，RepoDigests 记录的是代理地址；
+#                            代理通常原样透传上游 manifest，故 digest 仍可比。
+#      3. tagged_upstream  —— V1.3.9：compose 拉取后 RepoDigest 丢失，但
+#                            RepoTag 仍指向源仓库。有 provenance、无 RepoDigest，
+#                            应走内容级比对，绝不能落入 local_only 死锁显示「本地镜像」。
+#      4. content_mismatch —— 内容级比对（config digest）发现本地与远端确实不同。
 #
 #  状态取值：
 #    latest          已是最新
@@ -387,7 +390,7 @@ def _decide_update_state(
       - status           状态取值（见上方常量）
       - update_available 是否可更新
       - note             面向用户的说明（可为 None）
-      - method           判定依据（repo_digest / config_digest / none）
+      - method           判定依据（repo_digest / config_digest / tagged_repo / none）
     """
     # ---- 本地镜像不可读 ----
     if local_info is None:
@@ -484,6 +487,19 @@ def _decide_update_state(
             "update_available": True,
             "note": None,
             "method": "config_digest",
+        }
+
+    # ---- V1.3.9：有源仓库 RepoTag 证明来自上游，仅 RepoDigest 丢失 ----
+    #  compose 拉取后镜像被重新打 tag，RepoDigest 丢失、origin=tagged_upstream。
+    #  远端可达但内容摘要也取不到时，绝不能退回「本地镜像」或「错误」——
+    #  它明确有上游 provenance。保守判为「有更新」并提示重新拉取，
+    #  让用户可以恢复正常检测链路。
+    if origin == "tagged_upstream" and remote_digest:
+        return {
+            "status": STATUS_UPDATE_AVAILABLE,
+            "update_available": True,
+            "note": "镜像来自上游（RepoTag 可证），但缺少可比对 digest，建议重新拉取以恢复版本检测",
+            "method": "tagged_repo",
         }
 
     # ---- 远端可达但拿不到任何可比摘要 ----
@@ -668,6 +684,7 @@ async def check_one(
                         arch,
                         variant,
                         True,
+                        source,  # 复用 HEAD 阶段已命中的镜像源，避免重复遍历失败源
                     ),
                 )
                 if manifest_info:

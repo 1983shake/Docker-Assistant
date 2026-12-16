@@ -43,6 +43,32 @@ def verify_auth(credentials: HTTPBasicCredentials = Depends(security)):
     return True
 
 
+# 匹配 JSON/JS 字符串字面量中必须转义或剔除的控制字符
+# （\n \r \t \b \f 由 json.dumps 正常转义，这里只处理其余裸控制字符）
+import re as _re
+_CTRL_CHAR_RE = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize_for_template(value):
+    """递归净化要内嵌进页面的数据：剔除裸控制字符（NULL、DEL、其余 C0 控制符）。
+
+    背景：SSR 内嵌数据若含未转义控制字符，渲染出的 JS 字面量非法，页面解析失败。
+    json.dumps 会转义换行/回车/Tab，但 SQLite 里混入的其余控制字符不会——
+    统一在渲染前剔除，保证页面数据永远合法。
+    """
+    if isinstance(value, str):
+        return _CTRL_CHAR_RE.sub("", value)
+    if isinstance(value, list):
+        return [_sanitize_for_template(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_for_template(v) for k, v in value.items()}
+    return value
+
+
+def _sanitize_payload(payload: dict) -> dict:
+    return {k: _sanitize_for_template(v) for k, v in payload.items()}
+
+
 router = APIRouter(dependencies=[Depends(verify_auth)])
 templates = Jinja2Templates(directory="app/templates")
 
@@ -65,7 +91,7 @@ async def index(request: Request):
     return templates.TemplateResponse(
         request,
         "index.html",
-        {
+        _sanitize_payload({
             "app_name": APP_INFO["name"],
             "app_tagline": APP_INFO["tagline"],
             "app_version": APP_INFO["display_version"],
@@ -93,7 +119,7 @@ async def index(request: Request):
                 "log_retention_days": config.updater.log_retention_days,
                 "log_display_level": config.updater.log_display_level,
             },
-        },
+        }),
     )
 
 

@@ -225,6 +225,7 @@ backup/
 data/
 config/config.yaml.bak
 tests/
+*.bak
 
 # wordpress
 docs/screenshots_compressed/

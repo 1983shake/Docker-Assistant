@@ -1910,10 +1910,14 @@
                             _netSpeedTimer: null,
 
                             nodeSearchQuery: '',
-                            proxies: JSON.parse('{{ proxies | tojson | safe }}'),
-                            stats: JSON.parse('{{ stats | tojson | safe }}'),
-                            pullHistory: JSON.parse('{{ pull_history | tojson | safe }}'),
-                            pull_stats: JSON.parse('{{ pull_stats | tojson | safe }}'),
+                            // SSR 内嵌数据：Jinja2 tojson 输出直接作为 JS 字面量。
+                            // 不再用 JSON.parse 加单引号包裹的写法——数据含单引号/
+                            // 控制字符/特殊 Unicode 时会被 JS 解码还原为非法字符，
+                            // 导致页面解析失败白屏。tojson 的 htmlsafe 转义保证安全。
+                            proxies: {{ proxies | tojson }},
+                            stats: {{ stats | tojson }},
+                            pullHistory: {{ pull_history | tojson }},
+                            pull_stats: {{ pull_stats | tojson }},
                             host: window.location.host,
                             showAddModal: false, showPullsModal: false, showHelpModal: false, showLogsModal: false, showConfigModal: false,
 
@@ -2648,6 +2652,18 @@
             return r.json();
         }
 
+        // 并发去重：同一时刻对同一 GET 路径的多个请求合并为一次网络往返。
+        // 背景：切到「容器/镜像」页时 refreshContainers/refreshImages 与 refreshSummary
+        // 会各自请求 /results、/images，造成重复拉取。此处只合并「进行中」的请求，
+        // 请求结束即从表移除，不缓存结果——避免删除/更新后拿到过期数据。
+        const _apiInflight = new Map();
+        function apiDedup(path) {
+            if (_apiInflight.has(path)) return _apiInflight.get(path);
+            const p = api(path).finally(() => _apiInflight.delete(path));
+            _apiInflight.set(path, p);
+            return p;
+        }
+
         function formatBytes(n) {
             if (n == null || n < 0) return "—";
             if (n === 0) return "0 B";
@@ -2848,7 +2864,7 @@
 
         async function refreshSummary() {
             try {
-                const results = await api(`${U}/results`);
+                const results = await apiDedup(`${U}/results`);
                 const all = results.results || [];
                 let updatable = 0, error = 0;
                 for (const r of all) {
@@ -2857,7 +2873,7 @@
                 }
                 let dangling = 0, unused = 0;
                 try {
-                    const images = await api(`${U}/images`);
+                    const images = await apiDedup(`${U}/images`);
                     const list = images || [];
                     dangling = list.filter(i => i.dangling).length;
                     unused = list.filter(i => !i.dangling && (i.containers || 0) === 0).length;
@@ -3128,7 +3144,8 @@
             try {
                 const [containers, results] = await Promise.all([
                     api(`${U}/containers`, { signal: ctrl.signal }),
-                    api(`${U}/results`, { signal: ctrl.signal }),
+                    // /results 是内存读取（极快），无需 signal；走 dedup 与 summary 合并
+                    apiDedup(`${U}/results`),
                 ]);
                 if (!Array.isArray(containers)) throw new Error("容器列表接口返回格式错误");
                 updState.containers = containers;
@@ -3277,7 +3294,7 @@
         }
         async function refreshImages() {
             try {
-                const images = await api(`${U}/images`);
+                const images = await apiDedup(`${U}/images`);
                 updState.images = images || [];
                 setImageCount((images || []).length);
                 if (window.__currentMainView === "images") renderImages();
