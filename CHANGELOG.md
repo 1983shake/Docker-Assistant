@@ -18,18 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.3.9] - 2026-12-15
-
-转正式版 · RepoTag 来源识别修复与运行性能优化集成
-
-本版集成测试周期（T1 ~ T4）的全部改动：
-
-- 修复：用 docker-compose.yml 拉取镜像后，容器列表仍有镜像显示「本地镜像」且拒绝更新。根因是镜像在 daemon 内被重新打 tag 后 RepoDigest 丢失，而 `get_local_image_info()` 仅以 RepoDigest 判来源，无 digest 即判 `local_built`。现把「显式写出 registry 且严格匹配源仓库」的 RepoTag 作为独立来源证据，标记 `origin=tagged_upstream`；裸名 tag（如 `my-build:latest`）不采信，本地构建保护不削弱
-- 修复：`_decide_update_state()` 对 `tagged_upstream` 镜像走内容级比对；内容一致判 `latest`、不一致判 `update_available`，远端可达但取不到内容摘要时保守判有更新（依据 `tagged_repo`），不再落入「本地镜像」或「错误」死锁；远端确实不可达时仍明确报错
-- 修复：T1 的 RepoTag 来源识别只采信「显式写出 registry host（含 `.` 或 `:`）」的引用，漏掉了 Docker Hub 标准的 `namespace/repo:tag` 写法（如 `daitcl/mihomo:latest`、`linuxserver/qbittorrent:latest`）。NAS 实测 `mihomo` 的 RepoDigest 丢失后，其 `daitcl/mihomo:latest` RepoTag 未被采信，仍判 `local_built` → 容器列表显示「本地镜像」且拒绝更新。现将采信条件放宽为「含 `/` 的仓库限定引用」（覆盖 namespace/repo 与 host[:port]/repo），裸名 tag 仍先被挡住、保持本地构建保护
-- 优化：检测链路消除冗余网络请求。根因有两处——(1) `_fetch_auth()` 在 HEAD digest 探测与 manifest 内容比对时对同一 registry/repository 重复执行 `GET /v2/` challenge + token 换取，且跨容器检测也重复鉴权；(2) 需内容比对时 `get_remote_manifest_infos_multi()` 从头遍历全部镜像源，把已失败的源再试一遍。现为 `_fetch_auth()` 增加进程级 token 缓存（按 scheme/registry/repository/凭据隔离，TTL 240s，公开 registry 缓存空结果，收到 401/403 主动失效并同 scheme 重试一次），并为 manifest 查询新增 `preferred_source` 参数，`check_one()` 传入 HEAD 阶段已命中的源优先查询
-- 优化：容器列表与镜像管理页加载提速。根因是多个入口在短期内重复请求同一数据——前端 `refreshImages()` 与 `refreshSummary()` 各拉一次 `/images`、`refreshContainers()` 与 `refreshSummary()` 各拉一次 `/results`；后端 `/images` 每次都全量遍历镜像与全部容器统计引用数。现前端新增 `apiDedup()` 对同一 GET 路径的进行中请求合并为一次（不缓存结果、失败自动释放，避免过期数据）；后端 `DockerService.list_images()` 增加 3 秒 TTL 缓存（按 mirror_prefixes 区分），并在删除/清理/拉取等镜像变更后立即失效
-- 工程：新增 `tests/test_tagged_upstream.py`（21 项）、`tests/test_no_redundant_requests.py`（11 项）、`tests/test_load_speed.py`（11 项）与 `tests/test_api_dedup_frontend.js`；`tests/test_container_list_frontend.js` 注入 apiDedup 兼容层；`tests/test_repodigest_visible.py` 版本断言改为动态同源校验；全套回归通过
+> 后续改动累积于此；正式发版时整段转为正式版本记录。
 
 ## [1.3.8] - 2026-12-13
 

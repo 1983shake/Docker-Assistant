@@ -6,7 +6,6 @@ import logging
 import posixpath
 import socket
 import threading
-import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import docker
@@ -66,24 +65,9 @@ def _loopback_variant(mirror: str) -> Optional[str]:
 
 
 class DockerService:
-    # list_images 会同时遍历镜像与全部容器（统计引用数），是镜像管理页最重的操作。
-    # 前端多个入口（refreshImages / refreshSummary / 15s 轮询）短期内重复调用，
-    # 用短 TTL 缓存合并；任何镜像变更操作后立即失效，保证数据新鲜。
-    _IMAGES_CACHE_TTL = 3.0
-
     def __init__(self) -> None:
         self._client: Optional[docker.DockerClient] = None
         self.self_id = socket.gethostname()
-        self._images_cache: Optional[List[Dict[str, Any]]] = None
-        self._images_cache_at: float = 0.0
-        self._images_cache_key: Tuple[str, ...] = ()
-        self._images_cache_lock = threading.Lock()
-
-    def _invalidate_images_cache(self) -> None:
-        with self._images_cache_lock:
-            self._images_cache = None
-            self._images_cache_at = 0.0
-            self._images_cache_key = ()
 
     # ------------------------------------------------------------------ #
     @property
@@ -179,11 +163,10 @@ class DockerService:
             "repo_digests": [...],          # 原始 RepoDigests
             "repo_tags": [...],             # 原始 RepoTags
             "os": str, "architecture": str, "variant": str | None,
-            "origin": "pulled" | "proxied" | "tagged_upstream" | "local_built",
+            "origin": "pulled" | "proxied" | "local_built",
             "origin_note": str,             # 来源说明（面向用户）
             "digest": str | None,           # 可用于与远程比对的 repo digest
             "digest_repo": str | None,      # 该 digest 对应的 repo 名
-            "tagged_repo": str | None,      # RepoDigest 缺失时的仓库标签来源
           }
         镜像不存在时返回 None。
         """
@@ -249,49 +232,6 @@ class DockerService:
             digest = proxied_digest
             digest_repo = proxied_repo
 
-        # V1.3.9 修复：docker-compose.yml 拉取镜像后仍显示「本地镜像」。
-        # 场景：compose 拉取的镜像在 daemon 内被重新打 tag（如部署脚本
-        # 把 `<registry>/<repo>:<tag>` 又 alias 成另一个名字），或更换
-        # registry 前缀后，RepoDigests 会丢失，但 RepoTags 仍保留指向
-        # 上游仓库的标签。旧逻辑仅以 RepoDigest 判来源，无 digest 即
-        # local_built，导致正常拉取的镜像被误判为本地构建、显示「本地镜像」
-        # 且拒绝更新。这里把「指向源仓库的 RepoTag」作为独立来源证据，
-        # 标记为 tagged_upstream：它无 RepoDigest 可比，但与 local_built
-        # 不同，应继续走远程内容级比对，而不是直接判为本地镜像。
-        #
-        # 采信条件（两条同时成立，避免把本地构建镜像误判为上游）：
-        #   ① RepoTag 是「含 / 的仓库限定引用」——既包括显式 registry
-        #      前缀（host/repo:tag、host:port/repo:tag、localhost/repo:tag），
-        #      也包括 Docker Hub 的 namespace/repo:tag（如 daitcl/mihomo:latest、
-        #      linuxserver/qbittorrent:latest）。这类镜像来自 pull，本地 build
-        #      默认产物是裸名 tag（my-build:latest）不带 /。
-        #      V1.3.9-T2：上一版只认带 . 或 : 的 host 前缀，把 Docker Hub
-        #      标准 namespace/repo 写法误判为本地构建（NAS 实测 mihomo：
-        #      daitcl/mihomo:latest RepoDigest 丢失后被判 local_built→本地镜像）。
-        #   ② 解析出的 (registry, repository) 与本次期望的源仓库严格一致。
-        #      裸名 tag 无 /，parse_image_reference 会归到 library/ 下，
-        #      若恰与期望的 library/<name> 一致仍可能被 ② 命中，故 ① 必须先挡住。
-        def _is_repo_qualified(tag: str) -> bool:
-            # 去掉 tag 部分后仍含 /，即 <namespace>/<repo> 或 <host>/<namespace>/<repo>
-            repo_part = tag.rsplit(":", 1)[0] if ":" in tag.rsplit("/", 1)[-1] else tag
-            return "/" in repo_part
-
-        tagged_repo: Optional[str] = None
-        if registry and repository:
-            for t in repo_tags:
-                if not _is_repo_qualified(t):
-                    continue
-                try:
-                    t_registry, t_repository, _t_tag = parse_image_reference(t)
-                except Exception:
-                    continue
-                if (
-                    t_registry.lower() == registry.lower()
-                    and t_repository.lower() == repository.lower()
-                ):
-                    tagged_repo = t
-                    break
-
         # 来源判定始终以 RepoDigest 指向的 repo 为准，不因采纳代理 digest
         # 而误判为 pulled（digest_repo 若指向源仓库才是 pulled）。
         if digest_repo and digest_repo.lower() in expected_set:
@@ -300,9 +240,6 @@ class DockerService:
         elif proxied_repo:
             origin = "proxied"
             origin_note = f"经镜像站/代理拉取的镜像（RepoDigests 指向 {proxied_repo}）"
-        elif tagged_repo:
-            origin = "tagged_upstream"
-            origin_note = f"拉取的镜像（RepoDigest 已丢失，但 RepoTag 仍指向源仓库 {tagged_repo}）"
         else:
             origin = "local_built"
             origin_note = "本地构建或导入的镜像（无 RepoDigests，无上游 digest 可比对）"
@@ -319,7 +256,6 @@ class DockerService:
             "origin_note": origin_note,
             "digest": digest,
             "digest_repo": digest_repo,
-            "tagged_repo": tagged_repo,
         }
 
     # ------------------------------------------------------------------ #
@@ -602,7 +538,6 @@ class DockerService:
                                 len(kept_digests),
                             )
 
-                    self._invalidate_images_cache()
                     return image_ref, label
 
                 except PullCancelled:
@@ -688,7 +623,6 @@ class DockerService:
                 except Exception as e:
                     failed.append({"tag": t, "error": str(e)})
 
-        self._invalidate_images_cache()
         logger.info(
             "代理前缀标签清理完成：删除 %d 个，跳过 %d 个（仅剩前缀），失败 %d 个",
             len(removed),
@@ -1004,20 +938,10 @@ class DockerService:
         self,
         mirror_prefixes: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """列出本地镜像，每个镜像一条记录。短时间内的重复调用复用缓存。"""
-        prefixes = [p.strip().rstrip("/") for p in (mirror_prefixes or []) if p and p.strip()]
-        cache_key = tuple(prefixes)
-
-        now = time.monotonic()
-        with self._images_cache_lock:
-            if (
-                self._images_cache is not None
-                and self._images_cache_key == cache_key
-                and now - self._images_cache_at < self._IMAGES_CACHE_TTL
-            ):
-                return self._images_cache
-
+        """列出本地镜像，每个镜像一条记录。"""
         counts = self._image_reference_counts()
+        prefixes = [p.strip().rstrip("/") for p in (mirror_prefixes or []) if p and p.strip()]
+
         out: List[Dict[str, Any]] = []
         for img in self.client.images.list():
             attrs = img.attrs or {}
@@ -1052,11 +976,6 @@ class DockerService:
                     "dangling": len(raw_tags) == 0,
                 }
             )
-
-        with self._images_cache_lock:
-            self._images_cache = out
-            self._images_cache_at = time.monotonic()
-            self._images_cache_key = cache_key
         return out
 
     def _containers_using_image(self, image_ref: str) -> List[Dict[str, str]]:
@@ -1102,7 +1021,6 @@ class DockerService:
         except Exception as e:
             raise RuntimeError(f"删除镜像失败：{e}") from e
 
-        self._invalidate_images_cache()
         logger.info("已删除镜像 %s (force=%s, noprune=%s)", image_ref, force, noprune)
         return {"ok": True, "image": image_ref, "force": force}
 
@@ -1112,7 +1030,6 @@ class DockerService:
         untagged = [d.get("Untagged") for d in deleted if d.get("Untagged")]
         removed = [d.get("Deleted") for d in deleted if d.get("Deleted")]
         reclaimed = int(result.get("SpaceReclaimed") or 0)
-        self._invalidate_images_cache()
         logger.info(
             "镜像清理完成：删除 %d 个，取消标签 %d 个，释放 %.2f MB",
             len(removed),
@@ -1165,7 +1082,6 @@ class DockerService:
                 image_count += 1
                 freed += size
 
-        self._invalidate_images_cache()
         logger.info(
             "未使用镜像清理完成：删除 %d 个镜像（%d 个 tag），失败 %d 个，约释放 %.2f MB",
             image_count,
